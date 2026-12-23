@@ -18,6 +18,8 @@ export type SyncKey = (typeof SYNC_KEYS)[number];
 
 const META_KEY = "week168.sync.meta";
 export const CLOUD_UPDATED_EVENT = "week168:cloud-updated";
+/** Keys that were just saved in the cloud (detail.keys). */
+export const CLOUD_SAVED_EVENT = "week168:cloud-saved";
 export const LOCAL_DATA_CHANGED_EVENT = "week168:local-data-changed";
 
 export type SyncStatus = "offline" | "idle" | "syncing" | "synced" | "error";
@@ -302,6 +304,9 @@ async function uploadKeys(keys: string[], userId: string): Promise<boolean> {
   }
 
   if (mergedLocally) window.dispatchEvent(new Event(CLOUD_UPDATED_EVENT));
+  window.dispatchEvent(
+    new CustomEvent(CLOUD_SAVED_EVENT, { detail: { keys: [...uploadedValues.keys()] } }),
+  );
 
   setStatus(dirty.size === 0 ? "synced" : "syncing");
   return true;

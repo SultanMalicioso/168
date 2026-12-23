@@ -56,6 +56,13 @@ function PrivacyPage() {
           hora correcta.
         </li>
         <li>
+          <strong>Google Calendar:</strong> si lo conectás, guardamos el permiso que te da Google y
+          copiamos tus actividades con horario y tus tareas con fecha (nombre, horario y notas) a un
+          calendario aparte, «168», en tu cuenta de Google. Ese permiso solo alcanza a ese
+          calendario: no podemos ver los demás. Podés desconectarlo cuando quieras desde{" "}
+          <Link to="/auth">Tus datos y cuenta</Link>, y se borran el permiso y el calendario.
+        </li>
+        <li>
           <strong>Lista de espera de Pro:</strong> si te anotás en la lista de espera de 168 Pro,
           guardamos tu email para avisarte cuando esté disponible. Podés salir de la lista cuando
           quieras desde la app, y se borra si eliminás tu cuenta.
@@ -98,6 +105,14 @@ function PrivacyPage() {
         </li>
         <li>
           <strong>Lovable</strong> y <strong>Google</strong>: solo si elegís “Continuar con Google”.
+        </li>
+        <li>
+          <strong>Google Calendar</strong>: recibe tus actividades y tareas, solo si lo conectás. El
+          uso que hace 168 de la información recibida de las API de Google cumple la{" "}
+          <a href="https://developers.google.com/terms/api-services-user-data-policy">
+            Política de Datos del Usuario de los Servicios de API de Google
+          </a>
+          , incluidos los requisitos de uso limitado.
         </li>
         <li>
           <strong>Servicios de notificaciones de tu navegador</strong> (Apple, Google o Mozilla):

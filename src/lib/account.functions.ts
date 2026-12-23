@@ -13,6 +13,14 @@ export const deleteAccount = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const userId = context.userId;
 
+    /* Best effort: a problem on Google's side must not keep the account alive. */
+    try {
+      const { removeConnection } = await import("@/lib/google-calendar-link.server");
+      await removeConnection(userId);
+    } catch (e) {
+      console.error("account delete [google calendar]", e);
+    }
+
     for (const table of ["user_data", "push_subscriptions", "push_sent"] as const) {
       const { error } = await supabaseAdmin.from(table).delete().eq("user_id", userId);
       if (error) {

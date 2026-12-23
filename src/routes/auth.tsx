@@ -24,6 +24,7 @@ import { clearDeviceData, STATUS_LABEL, SYNC_KEYS, useCloudSync } from "@/lib/cl
 import { consentMetadata, LEGAL } from "@/lib/legal";
 import { PLAN_LABEL } from "@/lib/plan";
 import { usePlan } from "@/lib/use-plan";
+import { GoogleCalendarCard } from "@/components/sync/GoogleCalendarCard";
 import { DevPlanSwitch } from "@/components/plan/DevPlanSwitch";
 
 export const Route = createFileRoute("/auth")({
@@ -292,6 +293,8 @@ function AuthPage() {
             </div>
           )}
 
+          {user && <GoogleCalendarCard key={user.id} />}
+
           <DevPlanSwitch />
 
           <YourData signedIn={!!user} email={user?.email ?? null} onDeleteAccount={deleteAccount} />
@@ -385,7 +388,7 @@ function YourData({
             </AlertDialogTitle>
             <AlertDialogDescription>
               {signedIn
-                ? "Se borran tu cuenta y todos tus datos de la nube y de este dispositivo: actividades, tareas, objetivos, historial y avisos. No se puede deshacer."
+                ? "Se borran tu cuenta y todos tus datos de la nube y de este dispositivo: actividades, tareas, objetivos, historial y avisos. Si conectaste Google Calendar, también el calendario «168» de tu Google. No se puede deshacer."
                 : "Se borran todas tus actividades, tareas, objetivos e historial guardados en este navegador. No se puede deshacer."}
             </AlertDialogDescription>
           </AlertDialogHeader>

@@ -17,6 +17,7 @@ import { Route as PrivacidadRouteImport } from './routes/privacidad'
 import { Route as TerminosRouteImport } from './routes/terminos'
 import { Route as TodoRouteImport } from './routes/todo'
 import { Route as AuthCallbackRouteImport } from './routes/auth_.callback'
+import { Route as AuthGoogleCalendarRouteImport } from './routes/auth_.google-calendar'
 import { Route as ApiPublicPushTickRouteImport } from './routes/api/public/push-tick'
 
 const IndexRoute = IndexRouteImport.update({
@@ -59,6 +60,11 @@ const AuthCallbackRoute = AuthCallbackRouteImport.update({
   path: '/auth/callback',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AuthGoogleCalendarRoute = AuthGoogleCalendarRouteImport.update({
+  id: '/auth_/google-calendar',
+  path: '/auth/google-calendar',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPublicPushTickRoute = ApiPublicPushTickRouteImport.update({
   id: '/api/public/push-tick',
   path: '/api/public/push-tick',
@@ -74,6 +80,7 @@ export interface FileRoutesByFullPath {
   '/terminos': typeof TerminosRoute
   '/todo': typeof TodoRoute
   '/auth/callback': typeof AuthCallbackRoute
+  '/auth/google-calendar': typeof AuthGoogleCalendarRoute
   '/api/public/push-tick': typeof ApiPublicPushTickRoute
 }
 export interface FileRoutesByTo {
@@ -85,6 +92,7 @@ export interface FileRoutesByTo {
   '/terminos': typeof TerminosRoute
   '/todo': typeof TodoRoute
   '/auth/callback': typeof AuthCallbackRoute
+  '/auth/google-calendar': typeof AuthGoogleCalendarRoute
   '/api/public/push-tick': typeof ApiPublicPushTickRoute
 }
 export interface FileRoutesById {
@@ -97,6 +105,7 @@ export interface FileRoutesById {
   '/terminos': typeof TerminosRoute
   '/todo': typeof TodoRoute
   '/auth_/callback': typeof AuthCallbackRoute
+  '/auth_/google-calendar': typeof AuthGoogleCalendarRoute
   '/api/public/push-tick': typeof ApiPublicPushTickRoute
 }
 export interface FileRouteTypes {
@@ -110,6 +119,7 @@ export interface FileRouteTypes {
     | '/terminos'
     | '/todo'
     | '/auth/callback'
+    | '/auth/google-calendar'
     | '/api/public/push-tick'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -121,6 +131,7 @@ export interface FileRouteTypes {
     | '/terminos'
     | '/todo'
     | '/auth/callback'
+    | '/auth/google-calendar'
     | '/api/public/push-tick'
   id:
     | '__root__'
@@ -132,6 +143,7 @@ export interface FileRouteTypes {
     | '/terminos'
     | '/todo'
     | '/auth_/callback'
+    | '/auth_/google-calendar'
     | '/api/public/push-tick'
   fileRoutesById: FileRoutesById
 }
@@ -144,6 +156,7 @@ export interface RootRouteChildren {
   TerminosRoute: typeof TerminosRoute
   TodoRoute: typeof TodoRoute
   AuthCallbackRoute: typeof AuthCallbackRoute
+  AuthGoogleCalendarRoute: typeof AuthGoogleCalendarRoute
   ApiPublicPushTickRoute: typeof ApiPublicPushTickRoute
 }
 
@@ -205,6 +218,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthCallbackRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/auth_/google-calendar': {
+      id: '/auth_/google-calendar'
+      path: '/auth/google-calendar'
+      fullPath: '/auth/google-calendar'
+      preLoaderRoute: typeof AuthGoogleCalendarRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/public/push-tick': {
       id: '/api/public/push-tick'
       path: '/api/public/push-tick'
@@ -224,6 +244,7 @@ const rootRouteChildren: RootRouteChildren = {
   TerminosRoute: TerminosRoute,
   TodoRoute: TodoRoute,
   AuthCallbackRoute: AuthCallbackRoute,
+  AuthGoogleCalendarRoute: AuthGoogleCalendarRoute,
   ApiPublicPushTickRoute: ApiPublicPushTickRoute,
 }
 export const routeTree = rootRouteImport

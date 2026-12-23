@@ -15,6 +15,7 @@ import { reportLovableError } from "../lib/lovable-error-reporting";
 import { startCloudSync } from "../lib/cloud-sync";
 import { startNotifyEngine } from "../lib/notify-engine";
 import { startActivityAutoComplete } from "../lib/activity-autocomplete";
+import { startGoogleCalendarSync } from "../lib/google-calendar-sync";
 import { CookieNotice } from "../components/legal/CookieNotice";
 import { ConsentGate } from "../components/legal/ConsentGate";
 
@@ -152,6 +153,7 @@ function RootComponent() {
     startCloudSync();
     startNotifyEngine();
     startActivityAutoComplete();
+    startGoogleCalendarSync();
   }, []);
 
   return (
