@@ -19,8 +19,10 @@ export type Database = {
           calendar_id: string
           created_at: string
           last_synced_at: string | null
+          live_ids: string[] | null
           problem: string | null
           refresh_token: string
+          syncing_since: string | null
           time_zone: string
           user_id: string
         }
@@ -28,8 +30,10 @@ export type Database = {
           calendar_id: string
           created_at?: string
           last_synced_at?: string | null
+          live_ids?: string[] | null
           problem?: string | null
           refresh_token: string
+          syncing_since?: string | null
           time_zone: string
           user_id: string
         }
@@ -37,8 +41,10 @@ export type Database = {
           calendar_id?: string
           created_at?: string
           last_synced_at?: string | null
+          live_ids?: string[] | null
           problem?: string | null
           refresh_token?: string
+          syncing_since?: string | null
           time_zone?: string
           user_id?: string
         }

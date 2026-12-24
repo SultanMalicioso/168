@@ -2,7 +2,7 @@ export const LEGAL = {
   owner: "168",
   email: "168webapp@gmail.com",
   site: "https://168-theta.vercel.app",
-  updated: "23 de diciembre de 2026",
+  updated: "24 de diciembre de 2026",
   minAge: 13,
 } as const;
 

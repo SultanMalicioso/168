@@ -1,5 +1,13 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { planSync, todayIn, type GoogleEvent } from "@/lib/google-calendar-plan";
+import {
+  applyDeletions,
+  desiredEvents,
+  findDeletions,
+  planSync,
+  todayIn,
+  type GoogleEvent,
+  type RemovedItems,
+} from "@/lib/google-calendar-plan";
 import type { Store } from "@/lib/time-store";
 import { safeEqual } from "@/lib/rate-limit.server";
 
@@ -31,6 +39,8 @@ export interface GoogleCredentials {
 
 /** The user revoked access (or it expired): only connecting again fixes it. */
 export class GoogleAccessRevokedError extends Error {}
+/** The account's data changed while it was being read: run the sync again. */
+export class StoreChangedError extends Error {}
 /** The "168" calendar was deleted in Google. */
 export class CalendarMissingError extends Error {}
 
@@ -232,7 +242,7 @@ async function listEvents(accessToken: string, base: string, f: Fetch): Promise<
     const query = new URLSearchParams({
       maxResults: "2500",
       privateExtendedProperty: "app=168",
-      fields: "nextPageToken,items(id,recurringEventId,extendedProperties/private)",
+      fields: "nextPageToken,items(id,recurringEventId,recurrence,extendedProperties/private)",
       ...(pageToken ? { pageToken } : {}),
     });
     const page = await api<{ items?: GoogleEvent[]; nextPageToken?: string }>(
@@ -267,19 +277,58 @@ async function saveEvent(
   }
 }
 
-/** Runs one sync. `more` is true when there are changes left for another run. */
-export async function syncCalendar(
+/** Only an explicit "cancelled" counts: a glitch in Google must never delete the user's data. */
+async function wasDeleted(accessToken: string, base: string, id: string, f: Fetch) {
+  try {
+    const event = await api<{ status?: string }>(
+      accessToken,
+      "GET",
+      `${base}/${id}?fields=status`,
+      undefined,
+      f,
+    );
+    return event.status === "cancelled";
+  } catch (e) {
+    if (isGone(e)) return false;
+    throw e;
+  }
+}
+
+async function inBatches<T, R>(items: T[], run: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += PARALLEL) {
+    out.push(...(await Promise.all(items.slice(i, i + PARALLEL).map(run))));
+  }
+  return out;
+}
+
+type SyncStore = Pick<Store, "activities" | "tasks">;
+
+/**
+ * Runs one sync: first brings to 168 what the user deleted in Google, then
+ * copies 168 to the calendar. `more` is true when there is work left.
+ */
+export async function syncCalendar<S extends SyncStore>(
   input: {
     accessToken: string;
     calendarId: string;
     timeZone: string;
-    store: Pick<Store, "activities" | "tasks">;
+    store: S;
+    /** Events the last sync left in the calendar; null if it isn't known. */
+    known: string[] | null;
+    /** Saves the app's data; throws StoreChangedError if it isn't what was read. */
+    saveStore: (store: S) => Promise<void>;
+    /** Remembers the events left in the calendar, for the next sync. */
+    saveKnown: (ids: string[]) => Promise<void>;
     now?: Date;
   },
   f: Fetch = fetch,
-): Promise<{ more: boolean }> {
-  const { accessToken, calendarId, timeZone, store, now } = input;
+): Promise<{ more: boolean; removed: RemovedItems }> {
+  const { accessToken, calendarId, timeZone, known, now = new Date() } = input;
   const base = `/${encodeURIComponent(calendarId)}/events`;
+  const today = todayIn(timeZone, now);
+  let store = input.store;
+  let removed: RemovedItems = { tasks: [], activities: [] };
 
   let existing: GoogleEvent[];
   try {
@@ -289,24 +338,43 @@ export async function syncCalendar(
     throw e;
   }
 
-  const plan = planSync(store, existing, timeZone, todayIn(timeZone, now));
-  const jobs: (() => Promise<unknown>)[] = [
-    ...plan.remove.map((id) => async () => {
-      try {
-        await api(accessToken, "DELETE", `${base}/${id}`, undefined, f);
-      } catch (e) {
-        if (!isGone(e)) throw e;
-      }
-    }),
-    ...plan.upsert.map(
-      ({ event, exists }) =>
-        () =>
-          saveEvent(accessToken, base, event, exists, f),
-    ),
-  ];
-  const batch = jobs.slice(0, MAX_WRITES);
-  for (let i = 0; i < batch.length; i += PARALLEL) {
-    await Promise.all(batch.slice(i, i + PARALLEL).map((job) => job()));
+  const { missing, ended, revived } = findDeletions(store, existing, known, timeZone, now);
+  const confirmed = await inBatches(missing, (id) => wasDeleted(accessToken, base, id, f));
+  const deleted = [...missing.filter((_, i) => confirmed[i]), ...ended];
+  if (deleted.length > 0) {
+    ({ store, removed } = applyDeletions(store, deleted, timeZone, today));
+    await input.saveStore(store);
   }
-  return { more: jobs.length > batch.length };
+
+  const plan = planSync(store, existing, timeZone, today);
+  const planned = new Set(plan.upsert.map((u) => u.event.id));
+  for (const event of desiredEvents(store, timeZone, today)) {
+    if (revived.includes(event.id) && !planned.has(event.id)) {
+      plan.upsert.push({ event, exists: true });
+    }
+  }
+  const removals = plan.remove.slice(0, MAX_WRITES);
+  const upserts = plan.upsert.slice(0, MAX_WRITES - removals.length);
+
+  /*
+   * Saved before writing: if this run breaks halfway, what it deleted must not
+   * look later as deleted by the user.
+   */
+  if (removals.length > 0) await input.saveKnown(plan.keep);
+
+  await inBatches(removals, async (id) => {
+    try {
+      await api(accessToken, "DELETE", `${base}/${id}`, undefined, f);
+    } catch (e) {
+      if (!isGone(e)) throw e;
+    }
+  });
+  await inBatches(upserts, ({ event, exists }) => saveEvent(accessToken, base, event, exists, f));
+
+  const live = [...new Set([...plan.keep, ...upserts.map((u) => u.event.id)])].sort();
+  if (JSON.stringify(live) !== JSON.stringify(known)) await input.saveKnown(live);
+  return {
+    more: plan.remove.length + plan.upsert.length > removals.length + upserts.length,
+    removed,
+  };
 }

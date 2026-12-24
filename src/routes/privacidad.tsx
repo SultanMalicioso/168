@@ -59,7 +59,8 @@ function PrivacyPage() {
           <strong>Google Calendar:</strong> si lo conectás, guardamos el permiso que te da Google y
           copiamos tus actividades con horario y tus tareas con fecha (nombre, horario y notas) a un
           calendario aparte, «168», en tu cuenta de Google. Ese permiso solo alcanza a ese
-          calendario: no podemos ver los demás. Podés desconectarlo cuando quieras desde{" "}
+          calendario: no podemos ver los demás. Si borrás ahí algo que copió 168, también se borra
+          en 168. Podés desconectarlo cuando quieras desde{" "}
           <Link to="/auth">Tus datos y cuenta</Link>, y se borran el permiso y el calendario.
         </li>
         <li>

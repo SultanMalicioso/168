@@ -1,6 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { desiredEvents, eventIdOf, planSync, todayIn } from "./google-calendar-plan";
+import {
+  applyDeletions,
+  desiredEvents,
+  eventIdOf,
+  findDeletions,
+  planSync,
+  todayIn,
+} from "./google-calendar-plan";
 import type { Activity, Task } from "./time-store";
 
 const TZ = "America/Argentina/Buenos_Aires";
@@ -41,10 +48,15 @@ describe("activities", () => {
     assert.deepEqual(e.recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=MO,WE"]);
   });
 
-  it("one week only: repeats just on that week's days", () => {
-    const [e] = events([activity({ permanent: false, weekStart: "2026-12-28" })]);
-    assert.deepEqual(e.recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=2"]);
-    assert.equal(e.extendedProperties.private["until"], "2026-12-30");
+  it("one week only: one event per day, so each can be deleted on its own", () => {
+    const list = events([activity({ permanent: false, weekStart: "2026-12-28" })]);
+    assert.deepEqual(
+      list.map((e) => [e.recurrence, (e.start as { dateTime: string }).dateTime]),
+      [
+        [undefined, "2026-12-28T08:00:00"],
+        [undefined, "2026-12-30T08:00:00"],
+      ],
+    );
     const [single] = events([
       activity({ permanent: false, weekStart: "2026-12-28", dayIndices: [4] }),
     ]);
@@ -124,7 +136,11 @@ describe("planSync", () => {
 
   it("does nothing when the calendar is up to date", () => {
     const existing = events([activity()], [task()]);
-    assert.deepEqual(plan([activity()], [task()], existing), { upsert: [], remove: [] });
+    assert.deepEqual(plan([activity()], [task()], existing), {
+      upsert: [],
+      remove: [],
+      keep: existing.map((e) => e.id),
+    });
   });
 
   it("updates in place what changed", () => {
@@ -148,8 +164,8 @@ describe("planSync", () => {
 
     const week = activity({ permanent: false, weekStart: "2026-12-21" });
     const thisWeek = events([week]);
-    assert.equal(plan([], [], thisWeek).remove.length, 1);
-    assert.deepEqual(plan([week], [], thisWeek, "2026-12-28"), { upsert: [], remove: [] });
+    assert.equal(plan([], [], thisWeek).remove.length, 2);
+    assert.deepEqual(plan([week], [], thisWeek, "2026-12-28").remove, []);
   });
 
   it("never touches events the user added or changed inside a series", () => {
@@ -170,5 +186,81 @@ describe("todayIn", () => {
     const now = new Date("2026-12-24T01:00:00Z");
     assert.equal(todayIn(TZ, now), "2026-12-23");
     assert.equal(todayIn("UTC", now), "2026-12-24");
+  });
+});
+
+describe("deletions made in Google", () => {
+  /** Wednesday 10:00 in Buenos Aires: today's 08:00 is over, the next one is Monday. */
+  const NOW = new Date("2026-12-23T13:00:00Z");
+  const find = (
+    a: Activity[],
+    t: Task[],
+    existing: ReturnType<typeof events>,
+    known: string[] | null,
+  ) => findDeletions({ activities: a, tasks: t }, existing, known, TZ, NOW);
+  const none = { missing: [], ended: [], revived: [] };
+  const until = (value: string) => {
+    const [e] = events([activity()]);
+    return [{ ...e, recurrence: [`RRULE:FREQ=WEEKLY;UNTIL=${value};BYDAY=MO,WE`] }];
+  };
+
+  it("counts only what was there, is still planned and is gone", () => {
+    const id = eventIdOf("t:t1");
+    assert.deepEqual(find([], [task()], [], [id]), { ...none, missing: [id] });
+    assert.deepEqual(find([], [task()], [], null), none);
+    assert.deepEqual(find([], [task()], [], []), none);
+    assert.deepEqual(find([], [], [], [id]), none);
+    assert.deepEqual(find([], [task()], events([], [task()]), [id]), none);
+  });
+
+  it("a series ended by the user counts once nothing is left to come", () => {
+    const [{ id }] = events([activity()]);
+    assert.deepEqual(find([activity()], [], until("20261223T105959Z"), [id]).ended, [id]);
+    assert.deepEqual(find([activity()], [], until("20261227"), [id]).ended, [id]);
+    assert.deepEqual(find([activity()], [], until("20270115T105959Z"), [id]), none);
+  });
+
+  it("a series planned again after ending it is written anew", () => {
+    const [{ id }] = events([activity()]);
+    assert.deepEqual(find([activity()], [], until("20261222"), []).revived, [id]);
+    assert.deepEqual(find([activity()], [], until("20261222"), null), none);
+  });
+
+  it("the past of an ended series stays in Google", () => {
+    const p = planSync({ activities: [], tasks: [] }, until("20261222"), TZ, TODAY);
+    assert.deepEqual(p, { upsert: [], remove: [], keep: [] });
+  });
+
+  it("trashes the task and removes the activity, or just the deleted day", () => {
+    const store = {
+      goals: [],
+      activities: [
+        activity({ permanent: false, weekStart: "2026-12-28", dayStartTimes: { "2": "09:00" } }),
+        activity({ id: "a2" }),
+        activity({ id: "a3" }),
+      ],
+      tasks: [task(), task({ id: "t2" })],
+    };
+    const { store: next, removed } = applyDeletions(
+      store,
+      ["t:t1", "a:a1:540:2", "a:a2:480"].map(eventIdOf),
+      TZ,
+      TODAY,
+    );
+    assert.deepEqual(
+      next.tasks.map((t) => !!t.deletedAt),
+      [true, false],
+    );
+    assert.deepEqual(
+      next.activities.map((a) => [a.id, a.dayIndices, a.dayStartTimes]),
+      [
+        ["a1", [0], {}],
+        ["a3", [0, 2], undefined],
+      ],
+    );
+    assert.deepEqual(removed, {
+      tasks: [{ id: "t1", name: "Entregar" }],
+      activities: store.activities.slice(0, 2),
+    });
   });
 });
