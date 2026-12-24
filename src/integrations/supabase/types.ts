@@ -14,6 +14,36 @@ export type Database = {
   }
   public: {
     Tables: {
+      google_calendar_connections: {
+        Row: {
+          calendar_id: string
+          created_at: string
+          last_synced_at: string | null
+          problem: string | null
+          refresh_token: string
+          time_zone: string
+          user_id: string
+        }
+        Insert: {
+          calendar_id: string
+          created_at?: string
+          last_synced_at?: string | null
+          problem?: string | null
+          refresh_token: string
+          time_zone: string
+          user_id: string
+        }
+        Update: {
+          calendar_id?: string
+          created_at?: string
+          last_synced_at?: string | null
+          problem?: string | null
+          refresh_token?: string
+          time_zone?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       pro_waitlist: {
         Row: {
           created_at: string
