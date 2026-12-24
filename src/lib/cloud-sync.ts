@@ -452,6 +452,14 @@ async function pullFromCloud(quiet = false, adopt = false): Promise<Set<string> 
   return pullInFlight;
 }
 
+/** Downloads what the server just changed in the account's data. */
+export async function pullChanges(): Promise<void> {
+  /* A download already running may have read the data before the change. */
+  if (pullInFlight) await pullInFlight;
+  if (dirty.size > 0) await pushDirty();
+  await pullFromCloud(true);
+}
+
 /* -----------------------------------------------------------
  * INITIAL SYNC
  * --------------------------------------------------------- */

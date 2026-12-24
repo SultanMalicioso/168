@@ -9,10 +9,12 @@ import {
   GoogleAccessRevokedError,
   isValidState,
   refreshAccessToken,
+  StoreChangedError,
   syncCalendar,
 } from "./google-calendar.server";
 import type { GoogleEvent } from "./google-calendar-plan";
-import type { Activity, Task } from "./time-store";
+import { restoreRemoved } from "./google-calendar-undo";
+import type { Activity, Store, Task } from "./time-store";
 
 const creds = { clientId: "id", clientSecret: "secret" };
 const json = (status: number, body: unknown) => Response.json(body, { status });
@@ -21,14 +23,18 @@ const json = (status: number, body: unknown) => Response.json(body, { status });
 function fakeGoogle() {
   const events = new Map<string, GoogleEvent>();
   const writes: string[] = [];
+  const hidden = new Set<string>();
   let missing = false;
   const f = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
     const id = /\/events\/([^/]+)$/.exec(url.pathname)?.[1];
     if (missing) return json(404, {});
+    if (method === "GET" && id) return events.has(id) ? json(200, events.get(id)) : json(404, {});
     if (method === "GET") {
-      const items = [...events.values()].filter((e) => e.status !== "cancelled");
+      const items = [...events.values()].filter(
+        (e) => e.status !== "cancelled" && !hidden.has(e.id),
+      );
       /* Two events per page. */
       const from = Number(url.searchParams.get("pageToken") ?? 0);
       return json(200, {
@@ -48,8 +54,17 @@ function fakeGoogle() {
     events.set(body.id, body);
     return json(200, body);
   }) as typeof fetch;
+  const named = (summary: string) => [...events.values()].find((e) => e.summary === summary)!;
   return {
     f,
+    userDeletes: (name: string) =>
+      events.set(named(name).id, { ...named(name), status: "cancelled" }),
+    userEnds: (name: string, until: string) =>
+      events.set(named(name).id, {
+        ...named(name),
+        recurrence: [`RRULE:FREQ=WEEKLY;UNTIL=${until};BYDAY=MO`],
+      }),
+    hideFromList: (name: string) => hidden.add(named(name).id),
     writes,
     live: () => [...events.values()].filter((e) => e.status !== "cancelled"),
     dropCalendar: () => (missing = true),
@@ -78,34 +93,56 @@ const tasks = (n: number): Task[] =>
     createdAt: 1,
   }));
 
-const run = (g: ReturnType<typeof fakeGoogle>, a: Activity[], t: Task[]) =>
-  syncCalendar(
-    {
-      accessToken: "x",
-      calendarId: "cal@group.calendar.google.com",
-      timeZone: "UTC",
-      store: { activities: a, tasks: t },
-      now: new Date("2026-12-23T12:00:00Z"),
-    },
-    g.f,
-  );
+/** The account's side: what the app stores and what the last sync remembered. */
+function account(activities: Activity[], tasks: Task[] = []) {
+  const state = {
+    store: { goals: [], activities, tasks },
+    known: null as string[] | null,
+    changedMeanwhile: false,
+  };
+  const run = (g: ReturnType<typeof fakeGoogle>) =>
+    syncCalendar(
+      {
+        accessToken: "x",
+        calendarId: "cal@group.calendar.google.com",
+        timeZone: "UTC",
+        store: state.store,
+        known: state.known,
+        saveStore: async (store) => {
+          if (state.changedMeanwhile) throw new StoreChangedError();
+          state.store = store;
+        },
+        saveKnown: async (ids) => {
+          state.known = ids;
+        },
+        now: new Date("2026-12-23T12:00:00Z"),
+      },
+      g.f,
+    );
+  return { state, run };
+}
+const nothing = { tasks: [], activities: [] };
 
 describe("syncCalendar", () => {
   it("copies everything once and repeating it writes nothing", async () => {
     const g = fakeGoogle();
-    assert.deepEqual(await run(g, [activity], tasks(4)), { more: false });
+    const me = account([activity], tasks(4));
+    assert.deepEqual(await me.run(g), { more: false, removed: nothing });
     assert.equal(g.live().length, 5);
     g.writes.length = 0;
-    await run(g, [activity], tasks(4));
+    await me.run(g);
     assert.deepEqual(g.writes, []);
   });
 
   it("brings back an event whose id was deleted before", async () => {
     const g = fakeGoogle();
-    await run(g, [activity], []);
-    await run(g, [], []);
+    const me = account([activity]);
+    await me.run(g);
+    me.state.store = { ...me.state.store, activities: [] };
+    await me.run(g);
     assert.equal(g.live().length, 0);
-    await run(g, [activity], []);
+    me.state.store = { ...me.state.store, activities: [activity] };
+    assert.deepEqual((await me.run(g)).removed, nothing);
     assert.deepEqual(
       g.live().map((e) => [e.summary, e.status]),
       [["Leer", "confirmed"]],
@@ -114,15 +151,82 @@ describe("syncCalendar", () => {
 
   it("splits a big copy in several runs", async () => {
     const g = fakeGoogle();
-    assert.deepEqual(await run(g, [], tasks(200)), { more: true });
-    assert.deepEqual(await run(g, [], tasks(200)), { more: false });
+    const me = account([], tasks(200));
+    assert.deepEqual(await me.run(g), { more: true, removed: nothing });
+    assert.deepEqual(await me.run(g), { more: false, removed: nothing });
     assert.equal(g.live().length, 200);
   });
 
   it("tells apart a deleted calendar", async () => {
     const g = fakeGoogle();
+    const me = account([activity]);
+    await me.run(g);
     g.dropCalendar();
-    await assert.rejects(run(g, [activity], []), CalendarMissingError);
+    await assert.rejects(me.run(g), CalendarMissingError);
+    assert.equal(me.state.store.activities.length, 1);
+  });
+
+  it("deletes in 168 what was deleted in Google, and undoing it brings it back", async () => {
+    const g = fakeGoogle();
+    const me = account([activity], tasks(2));
+    await me.run(g);
+    g.userDeletes("Leer");
+    g.userDeletes("Tarea 1");
+    const { removed } = await me.run(g);
+    assert.deepEqual(removed, {
+      activities: [activity],
+      tasks: [{ id: "t1", name: "Tarea 1" }],
+    });
+    assert.deepEqual(me.state.store.activities, []);
+    assert.deepEqual(
+      me.state.store.tasks.map((t) => !!t.deletedAt),
+      [false, true],
+    );
+    assert.deepEqual((await me.run(g)).removed, nothing);
+    assert.equal(g.live().length, 1);
+
+    me.state.store = restoreRemoved(me.state.store as unknown as Store, removed) as never;
+    assert.deepEqual((await me.run(g)).removed, nothing);
+    assert.deepEqual((await me.run(g)).removed, nothing);
+    assert.equal(g.live().length, 3);
+    assert.equal(me.state.store.activities.length, 1);
+  });
+
+  it("undoing a series ended in Google writes it whole again", async () => {
+    const g = fakeGoogle();
+    const me = account([activity]);
+    await me.run(g);
+    g.userEnds("Leer", "20261220T235959Z");
+    const { removed } = await me.run(g);
+    assert.equal(removed.activities.length, 1);
+    /* Its past stays there. */
+    await me.run(g);
+    assert.equal(g.live().length, 1);
+    me.state.store = restoreRemoved(me.state.store as unknown as Store, removed) as never;
+    for (let i = 0; i < 2; i++) assert.deepEqual((await me.run(g)).removed, nothing);
+    assert.deepEqual(g.live()[0].recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=MO"]);
+  });
+
+  it("never deletes for a list that comes back incomplete", async () => {
+    const g = fakeGoogle();
+    const me = account([activity], tasks(3));
+    await me.run(g);
+    g.hideFromList("Leer");
+    assert.deepEqual((await me.run(g)).removed, nothing);
+    assert.equal(me.state.store.activities.length, 1);
+  });
+
+  it("changes nothing if the account's data changed meanwhile", async () => {
+    const g = fakeGoogle();
+    const me = account([activity], tasks(1));
+    await me.run(g);
+    g.userDeletes("Leer");
+    me.state.changedMeanwhile = true;
+    g.writes.length = 0;
+    await assert.rejects(me.run(g), StoreChangedError);
+    assert.deepEqual(g.writes, []);
+    me.state.changedMeanwhile = false;
+    assert.equal((await me.run(g)).removed.activities.length, 1);
   });
 });
 

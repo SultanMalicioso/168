@@ -1,8 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import type { Json } from "@/integrations/supabase/types";
+import type { RemovedItems } from "@/lib/google-calendar-plan";
 import type { Store } from "@/lib/time-store";
 
-/* Server functions of the Google Calendar link (168 → Google). */
+/* Server functions of the Google Calendar link: 168 → Google, plus deletions made in Google. */
 
 export type GoogleCalendarProblem = "revoked" | "calendar_missing";
 
@@ -14,7 +16,8 @@ export interface GoogleCalendarStatus {
   lastSyncedAt: string | null;
 }
 
-export type GoogleSyncResult = "off" | "reconnect" | "more" | "done";
+/** off: nothing to sync with. busy: another device is syncing right now. */
+export type GoogleSyncResult = "off" | "reconnect" | "busy" | "more" | "done";
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -152,6 +155,7 @@ export const finishGoogleCalendar = createServerFn({ method: "POST" })
         calendar_id: calendarId,
         time_zone: data.timeZone,
         problem: null,
+        ...(created ? { live_ids: null } : {}),
       },
       { onConflict: "user_id" },
     );
@@ -165,75 +169,108 @@ export const finishGoogleCalendar = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-/** Copies the account's saved activities and tasks to the "168" calendar. */
+/**
+ * Copies the account's saved activities and tasks to the "168" calendar, and
+ * deletes in 168 what the user deleted there.
+ */
 export const syncGoogleCalendar = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: unknown) => {
     if (!isObject(input)) throw new Error("Datos inválidos");
     return { timeZone: parseTimeZone(input.timeZone) };
   })
-  .handler(async ({ data, context }): Promise<{ result: GoogleSyncResult }> => {
-    await limit("gcal-sync", context.userId, 90);
-    const google = await import("@/lib/google-calendar.server");
-    const { readConnection } = await import("@/lib/google-calendar-link.server");
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  .handler(
+    async ({ data, context }): Promise<{ result: GoogleSyncResult; removed?: RemovedItems }> => {
+      await limit("gcal-sync", context.userId, 90);
+      const google = await import("@/lib/google-calendar.server");
+      const { lockConnection, readConnection, unlockConnection } =
+        await import("@/lib/google-calendar-link.server");
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { userId } = context;
 
-    const credentials = google.readGoogleCredentials();
-    if (!credentials) return { result: "off" };
-    const connection = await readConnection(context.userId);
-    if (!connection || connection === "unavailable") return { result: "off" };
-    if (connection.problem) return { result: "reconnect" };
+      const credentials = google.readGoogleCredentials();
+      if (!credentials) return { result: "off" };
+      const found = await readConnection(userId);
+      if (!found || found === "unavailable" || found.problem) return { result: "off" };
+      if (!(await lockConnection(userId))) return { result: "busy" };
 
-    const save = async (patch: {
-      problem?: GoogleCalendarProblem;
-      last_synced_at?: string;
-      time_zone?: string;
-    }) => {
-      const { error } = await supabaseAdmin
-        .from("google_calendar_connections")
-        .update(patch)
-        .eq("user_id", context.userId);
-      if (error) console.error(`google calendar [update]: ${error.message}`);
-    };
+      const save = async (patch: {
+        problem?: GoogleCalendarProblem;
+        last_synced_at?: string;
+        time_zone?: string;
+        live_ids?: string[];
+      }) => {
+        const { error } = await supabaseAdmin
+          .from("google_calendar_connections")
+          .update(patch)
+          .eq("user_id", userId);
+        if (error) throw new Error(`google calendar [update]: ${error.message}`);
+      };
 
-    const { data: row, error } = await context.supabase
-      .from("user_data")
-      .select("value")
-      .eq("user_id", context.userId)
-      .eq("key", "week168.v2")
-      .maybeSingle();
-    if (error) throw new Error("No pudimos leer tus datos.");
-    const store = row?.value as unknown as Partial<Store> | null | undefined;
-    /* Nothing saved yet: never read that as "delete every event". */
-    if (!store || !Array.isArray(store.activities)) return { result: "done" };
+      try {
+        /* Read again: another sync may have finished just before the lock. */
+        const connection = await readConnection(userId);
+        if (!connection || connection === "unavailable") return { result: "off" };
 
-    try {
-      const accessToken = await google.refreshAccessToken(credentials, connection.refresh_token);
-      const { more } = await google.syncCalendar({
-        accessToken,
-        calendarId: connection.calendar_id,
-        timeZone: data.timeZone,
-        store: {
-          activities: store.activities,
-          tasks: Array.isArray(store.tasks) ? store.tasks : [],
-        },
-      });
-      if (more) return { result: "more" };
-      await save({ last_synced_at: new Date().toISOString(), time_zone: data.timeZone });
-      return { result: "done" };
-    } catch (e) {
-      if (e instanceof google.GoogleAccessRevokedError) {
-        await save({ problem: "revoked" });
-        return { result: "reconnect" };
+        const { data: row, error } = await context.supabase
+          .from("user_data")
+          .select("value, updated_at")
+          .eq("user_id", userId)
+          .eq("key", "week168.v2")
+          .maybeSingle();
+        if (error) throw new Error(error.message);
+        const saved = row?.value as unknown as Partial<Store> | null | undefined;
+        /* Nothing saved yet: never read that as "delete every event". */
+        if (!row || !saved || !Array.isArray(saved.activities)) return { result: "done" };
+
+        const accessToken = await google.refreshAccessToken(credentials, connection.refresh_token);
+        const { more, removed } = await google.syncCalendar({
+          accessToken,
+          calendarId: connection.calendar_id,
+          timeZone: data.timeZone,
+          known: connection.live_ids,
+          store: {
+            ...saved,
+            activities: saved.activities,
+            tasks: Array.isArray(saved.tasks) ? saved.tasks : [],
+          },
+          saveKnown: (ids) => save({ live_ids: ids }),
+          /* Only over the version that was read: a device may have just saved. */
+          saveStore: async (store) => {
+            const { data: updated, error: saveError } = await context.supabase
+              .from("user_data")
+              .update({ value: store as unknown as Json, updated_at: new Date().toISOString() })
+              .eq("user_id", userId)
+              .eq("key", "week168.v2")
+              .eq("updated_at", row.updated_at)
+              .select("key");
+            if (saveError) throw new Error(saveError.message);
+            if (updated.length === 0) throw new google.StoreChangedError();
+          },
+        });
+        if (!more) {
+          await save({ last_synced_at: new Date().toISOString(), time_zone: data.timeZone });
+        }
+        return { result: more ? "more" : "done", removed };
+      } catch (e) {
+        if (e instanceof google.StoreChangedError) return { result: "more" };
+        const problem =
+          e instanceof google.GoogleAccessRevokedError
+            ? "revoked"
+            : e instanceof google.CalendarMissingError
+              ? "calendar_missing"
+              : null;
+        if (problem) {
+          await save({ problem });
+          return { result: "reconnect" };
+        }
+        console.error("google calendar [sync]", e);
+        throw new Error("No pudimos actualizar Google Calendar. Probá de nuevo en unos minutos.");
+      } finally {
+        await unlockConnection(userId);
       }
-      if (e instanceof google.CalendarMissingError) {
-        await save({ problem: "calendar_missing" });
-        return { result: "reconnect" };
-      }
-      console.error("google calendar [sync]", e);
-      throw new Error("No pudimos actualizar Google Calendar. Probá de nuevo en unos minutos.");
-    }
-  });
+    },
+  );
 
 export const disconnectGoogleCalendar = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])

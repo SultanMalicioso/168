@@ -8,16 +8,21 @@ import {
   type Task,
 } from "@/lib/time-store";
 import { parseTime } from "@/lib/schedule-conflicts";
+import { trashTask } from "@/lib/task-utils";
 
 /* ------------------------------------------------------------------ *
  * What the "168" calendar in Google should contain (pure, server only).
  *
- * - An activity with a start time → one event per distinct start time,
- *   weekly if permanent, or limited to its own week.
+ * - A permanent activity with a start time → one weekly event per distinct
+ *   start time. One-week activities → one event per day.
  * - A task with a date → an event at its time, or all day without one.
  *
  * Event ids are derived from the activity / task, so the sync needs no
  * mapping table and repeating it never duplicates anything.
+ *
+ * Deleting an event in Google deletes it in 168 too. To tell that apart from
+ * 168's own deletions, each sync remembers which events it left there: one
+ * that was there, is still planned and is now gone was deleted by the user.
  * ------------------------------------------------------------------ */
 
 const DAY_MS = 86_400_000;
@@ -43,6 +48,25 @@ export interface GoogleEvent {
 export interface SyncPlan {
   upsert: { event: GoogleEvent; exists: boolean }[];
   remove: string[];
+  /** Planned events that are already in the calendar. */
+  keep: string[];
+}
+
+type Plannable = Pick<Store, "activities" | "tasks">;
+
+/** What an event stands for in the app. */
+type Source = { taskId: string } | { activityId: string; days: number[] };
+
+interface Planned {
+  event: GoogleEvent;
+  source: Source;
+}
+
+/** What was deleted in 168 because the user deleted it in Google. */
+export interface RemovedItems {
+  tasks: { id: string; name: string }[];
+  /** As they were, so the deletion can be undone. */
+  activities: Activity[];
 }
 
 /* ---------------- dates as yyyy-mm-dd, independent of the server's zone ---------------- */
@@ -108,7 +132,7 @@ function build(
   };
 }
 
-function activityEvents(a: Activity, timeZone: string, today: string): GoogleEvent[] {
+function activityEvents(a: Activity, timeZone: string, today: string): Planned[] {
   const minutes = Math.round(Math.min(24, Math.max(0, Number(a.hoursPerDay) || 0)) * 60);
   if (minutes === 0) return [];
 
@@ -128,23 +152,28 @@ function activityEvents(a: Activity, timeZone: string, today: string): GoogleEve
     daysByTime.set(start, [...(daysByTime.get(start) ?? []), day]);
   }
 
-  return [...daysByTime].map(([start, days]) => {
+  const plan = (key: string, start: number, days: number[]): Planned => {
     const first = addDays(week, days[0]);
-    const rule = `RRULE:FREQ=WEEKLY;BYDAY=${days.map((d) => BYDAY[d]).join(",")}`;
-    const recurrence = a.permanent
-      ? [rule]
-      : days.length > 1
-        ? [`${rule};COUNT=${days.length}`]
-        : undefined;
-    return build(`a:${a.id}:${start}`, a.permanent ? null : addDays(week, days[days.length - 1]), {
-      summary: text(a.name, 200) || "Actividad",
-      description: text(a.notes, 2000) || undefined,
-      start: at(first, start, timeZone),
-      end: at(first, start + minutes, timeZone),
-      recurrence,
-      transparency: "opaque",
-    });
-  });
+    return {
+      source: { activityId: a.id, days },
+      event: build(key, a.permanent ? null : first, {
+        summary: text(a.name, 200) || "Actividad",
+        description: text(a.notes, 2000) || undefined,
+        start: at(first, start, timeZone),
+        end: at(first, start + minutes, timeZone),
+        recurrence: a.permanent
+          ? [`RRULE:FREQ=WEEKLY;BYDAY=${days.map((d) => BYDAY[d]).join(",")}`]
+          : undefined,
+        transparency: "opaque",
+      }),
+    };
+  };
+
+  return [...daysByTime].flatMap(([start, days]) =>
+    a.permanent
+      ? [plan(`a:${a.id}:${start}`, start, days)]
+      : days.map((day) => plan(`a:${a.id}:${start}:${day}`, start, [day])),
+  );
 }
 
 function taskEvent(t: Task, timeZone: string): GoogleEvent | null {
@@ -179,7 +208,7 @@ function taskEvent(t: Task, timeZone: string): GoogleEvent | null {
 }
 
 /** Standalone tasks plus the legacy ones stored inside activities, once each. */
-function allTasks(store: Pick<Store, "activities" | "tasks">): Task[] {
+function allTasks(store: Plannable): Task[] {
   const byId = new Map<string, Task>();
   for (const t of [...store.tasks, ...store.activities.flatMap((a) => a.tasks ?? [])]) {
     if (t && !byId.has(t.id)) byId.set(t.id, t);
@@ -187,18 +216,159 @@ function allTasks(store: Pick<Store, "activities" | "tasks">): Task[] {
   return [...byId.values()];
 }
 
-export function desiredEvents(
-  store: Pick<Store, "activities" | "tasks">,
-  timeZone: string,
-  today: string,
-): GoogleEvent[] {
+function plannedEvents(store: Plannable, timeZone: string, today: string): Planned[] {
   return [
     ...store.activities.flatMap((a) => activityEvents(a, timeZone, today)),
     ...allTasks(store)
       .filter((t) => !t.deletedAt && !t.archived)
-      .map((t) => taskEvent(t, timeZone))
-      .filter((e) => e !== null),
+      .flatMap((t) => {
+        const event = taskEvent(t, timeZone);
+        return event ? [{ event, source: { taskId: t.id } }] : [];
+      }),
   ];
+}
+
+export const desiredEvents = (store: Plannable, timeZone: string, today: string): GoogleEvent[] =>
+  plannedEvents(store, timeZone, today).map((p) => p.event);
+
+/* ---------------- deletions made in Google ---------------- */
+
+/** Properties of the events 168 made; not the user's own, copies or single occurrences. */
+function ownEvents(existing: GoogleEvent[]): Map<string, Record<string, string>> {
+  const ours = new Map<string, Record<string, string>>();
+  for (const e of existing) {
+    const props = e.extendedProperties?.private;
+    if (e.recurringEventId || !props?.["key"] || eventIdOf(props["key"]) !== e.id) continue;
+    ours.set(e.id, props);
+  }
+  return ours;
+}
+
+/** "yyyy-mm-ddThh:mm" on the user's clock, to compare as text. */
+function localMinute(date: Date, timeZone: string): string {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+      .formatToParts(date)
+      .map((x) => [x.type, x.value]),
+  );
+  return `${p["year"]}-${p["month"]}-${p["day"]}T${p["hour"]}:${p["minute"]}`;
+}
+
+/**
+ * Deleting "this and following events" leaves the series there with an end
+ * (UNTIL), which 168 never writes. Null without one; user's clock otherwise.
+ */
+function seriesEnd(e: GoogleEvent, timeZone: string): string | null {
+  const m = /UNTIL=(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?/.exec(
+    e.recurrence?.join(";") ?? "",
+  );
+  if (!m) return null;
+  return m[4]
+    ? localMinute(new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])), timeZone)
+    : `${m[1]}-${m[2]}-${m[3]}T23:59`;
+}
+
+/** Whether the user ended the series and nothing is left to come. */
+function isCutShort(existing: GoogleEvent, planned: Planned, timeZone: string, now: Date) {
+  if (!planned.event.recurrence || !("days" in planned.source)) return false;
+  const end = seriesEnd(existing, timeZone);
+  if (!end) return false;
+  const start = "dateTime" in planned.event.start ? planned.event.start.dateTime.slice(10, 16) : "";
+  const from = localMinute(now, timeZone);
+  for (let i = 0; i <= 7; i++) {
+    const day = addDays(from.slice(0, 10), i);
+    const weekday = (new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7;
+    if (planned.source.days.includes(weekday) && day + start > from) return day + start > end;
+  }
+  return false;
+}
+
+export interface GoogleDeletions {
+  /** Gone from the list: confirm each one with Google before believing it. */
+  missing: string[];
+  /** Series the user ended. */
+  ended: string[];
+  /** Series ended before, but planned again since (undone): write them anew. */
+  revived: string[];
+}
+
+export function findDeletions(
+  store: Plannable,
+  existing: GoogleEvent[],
+  /** Events the last sync left in the calendar; null if it isn't known. */
+  known: string[] | null,
+  timeZone: string,
+  now: Date,
+): GoogleDeletions {
+  const byId = new Map(existing.map((e) => [e.id, e]));
+  const before = new Set(known ?? []);
+  const out: GoogleDeletions = { missing: [], ended: [], revived: [] };
+  for (const planned of plannedEvents(store, timeZone, todayIn(timeZone, now))) {
+    const { id } = planned.event;
+    const found = byId.get(id);
+    if (!found) {
+      if (before.has(id)) out.missing.push(id);
+    } else if (isCutShort(found, planned, timeZone, now)) {
+      if (before.has(id)) out.ended.push(id);
+      else if (known) out.revived.push(id);
+    }
+  }
+  return out;
+}
+
+/**
+ * Deletes in 168 what those events stand for: tasks go to the trash, and an
+ * activity loses the event's days, or goes away when it has no days left.
+ */
+export function applyDeletions<S extends Plannable>(
+  store: S,
+  ids: string[],
+  timeZone: string,
+  today: string,
+): { store: S; removed: RemovedItems } {
+  const gone = new Set(ids);
+  const removed: RemovedItems = { tasks: [], activities: [] };
+  const daysGone = new Map<string, Set<number>>();
+  let next = store;
+
+  for (const { event, source } of plannedEvents(store, timeZone, today)) {
+    if (!gone.has(event.id)) continue;
+    if ("taskId" in source) {
+      const task = allTasks(store).find((t) => t.id === source.taskId);
+      removed.tasks.push({ id: source.taskId, name: task?.name ?? "Tarea" });
+      next = trashTask(next as unknown as Store, source.taskId) as unknown as S;
+    } else {
+      const days = daysGone.get(source.activityId) ?? new Set<number>();
+      source.days.forEach((d) => days.add(d));
+      daysGone.set(source.activityId, days);
+    }
+  }
+
+  const activities = next.activities.flatMap((a) => {
+    const days = daysGone.get(a.id);
+    if (!days) return [a];
+    removed.activities.push(a);
+    const left = [...activityDays(a)].filter((d) => !days.has(d)).sort((x, y) => x - y);
+    if (left.length === 0) return [];
+    const times = Object.entries(a.dayStartTimes ?? {}).filter(([d]) => !days.has(Number(d)));
+    return [
+      {
+        ...a,
+        dayIndices: left,
+        daysPerWeek: left.length,
+        ...(a.dayStartTimes ? { dayStartTimes: Object.fromEntries(times) } : {}),
+      },
+    ];
+  });
+  return { store: { ...next, activities }, removed };
 }
 
 /* ---------------- what has to change ---------------- */
@@ -209,7 +379,7 @@ export function desiredEvents(
  * forgets completed tasks after a day), unless their task was deleted.
  */
 export function planSync(
-  store: Pick<Store, "activities" | "tasks">,
+  store: Plannable,
   existing: GoogleEvent[],
   timeZone: string,
   today: string,
@@ -223,12 +393,14 @@ export function planSync(
   );
   const thisWeek = mondayKeyOf(today);
 
-  const ours = new Map<string, Record<string, string>>();
-  for (const e of existing) {
-    const props = e.extendedProperties?.private;
-    if (e.recurringEventId || !props?.["key"] || eventIdOf(props["key"]) !== e.id) continue;
-    ours.set(e.id, props);
-  }
+  const ours = ownEvents(existing);
+
+  /* The past of a series the user ended is theirs: it stays. */
+  const ended = new Set(
+    existing
+      .filter((e) => (seriesEnd(e, timeZone)?.slice(0, 10) ?? "9999") <= today)
+      .map((e) => e.id),
+  );
 
   const upsert = desired
     .filter((e) => ours.get(e.id)?.["hash"] !== e.extendedProperties.private["hash"])
@@ -236,12 +408,12 @@ export function planSync(
 
   const remove = [...ours]
     .filter(([id, props]) => {
-      if (wanted.has(id)) return false;
+      if (wanted.has(id) || ended.has(id)) return false;
       if (trashed.has(id)) return true;
       const historyBefore = props["key"].startsWith("t:") ? today : thisWeek;
       return !props["until"] || props["until"] >= historyBefore;
     })
     .map(([id]) => id);
 
-  return { upsert, remove };
+  return { upsert, remove, keep: [...ours.keys()].filter((id) => wanted.has(id)) };
 }
