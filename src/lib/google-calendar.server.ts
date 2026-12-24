@@ -1,12 +1,14 @@
 import { createHmac, randomBytes } from "node:crypto";
 import {
   applyDeletions,
+  applyEdits,
   desiredEvents,
   findDeletions,
   planSync,
   todayIn,
   type GoogleEvent,
   type RemovedItems,
+  type UpdatedItems,
 } from "@/lib/google-calendar-plan";
 import type { Store } from "@/lib/time-store";
 import { safeEqual } from "@/lib/rate-limit.server";
@@ -241,8 +243,8 @@ async function listEvents(accessToken: string, base: string, f: Fetch): Promise<
   do {
     const query = new URLSearchParams({
       maxResults: "2500",
-      privateExtendedProperty: "app=168",
-      fields: "nextPageToken,items(id,recurringEventId,recurrence,extendedProperties/private)",
+      fields:
+        "nextPageToken,items(id,recurringEventId,summary,start,end,recurrence,extendedProperties/private)",
       ...(pageToken ? { pageToken } : {}),
     });
     const page = await api<{ items?: GoogleEvent[]; nextPageToken?: string }>(
@@ -265,14 +267,30 @@ async function saveEvent(
   exists: boolean,
   f: Fetch,
 ) {
-  const update = () =>
-    api(accessToken, "PUT", `${base}/${event.id}`, { ...event, status: "confirmed" }, f);
-  if (exists) return update();
+  const url = `${base}/${event.id}`;
+  if (exists) {
+    /* Only what 168 decides: the color or reminders the user set there stay. */
+    const clear = { date: null, dateTime: null, timeZone: null };
+    return api(
+      accessToken,
+      "PATCH",
+      url,
+      {
+        ...event,
+        description: event.description ?? "",
+        start: { ...clear, ...event.start },
+        end: { ...clear, ...event.end },
+      },
+      f,
+    );
+  }
   try {
     return await api(accessToken, "POST", base, event, f);
   } catch (e) {
     /* The id was used before (Google keeps deleted events): bring it back. */
-    if (e instanceof GoogleApiError && e.status === 409) return update();
+    if (e instanceof GoogleApiError && e.status === 409) {
+      return api(accessToken, "PUT", url, { ...event, status: "confirmed" }, f);
+    }
     throw e;
   }
 }
@@ -305,7 +323,7 @@ async function inBatches<T, R>(items: T[], run: (item: T) => Promise<R>): Promis
 type SyncStore = Pick<Store, "activities" | "tasks">;
 
 /**
- * Runs one sync: first brings to 168 what the user deleted in Google, then
+ * Runs one sync: first brings to 168 what the user deleted or changed in Google, then
  * copies 168 to the calendar. `more` is true when there is work left.
  */
 export async function syncCalendar<S extends SyncStore>(
@@ -323,7 +341,7 @@ export async function syncCalendar<S extends SyncStore>(
     now?: Date;
   },
   f: Fetch = fetch,
-): Promise<{ more: boolean; removed: RemovedItems }> {
+): Promise<{ more: boolean; removed: RemovedItems; updated: UpdatedItems }> {
   const { accessToken, calendarId, timeZone, known, now = new Date() } = input;
   const base = `/${encodeURIComponent(calendarId)}/events`;
   const today = todayIn(timeZone, now);
@@ -343,16 +361,29 @@ export async function syncCalendar<S extends SyncStore>(
   const deleted = [...missing.filter((_, i) => confirmed[i]), ...ended];
   if (deleted.length > 0) {
     ({ store, removed } = applyDeletions(store, deleted, timeZone, today));
+  }
+  const edits = applyEdits(store, existing, timeZone, now);
+  const { updated, replaced } = edits;
+  store = edits.store;
+  if (deleted.length + updated.tasks.length + updated.activities.length > 0) {
     await input.saveStore(store);
   }
 
-  const plan = planSync(store, existing, timeZone, today);
+  const plan = planSync(store, existing, timeZone, now);
   const planned = new Set(plan.upsert.map((u) => u.event.id));
-  for (const event of desiredEvents(store, timeZone, today)) {
-    if (revived.includes(event.id) && !planned.has(event.id)) {
-      plan.upsert.push({ event, exists: true });
-    }
+  const wanted = desiredEvents(store, timeZone, today);
+  const rewrite = new Set([...revived, ...replaced.map((r) => r.id)]);
+  for (const event of wanted) {
+    if (rewrite.has(event.id) && !planned.has(event.id)) plan.upsert.push({ event, exists: true });
   }
+  /* 168 writes the edited series whole, so both halves of the old one go. */
+  const stays = new Set(wanted.map((e) => e.id));
+  plan.remove = [
+    ...new Set([
+      ...plan.remove,
+      ...replaced.flatMap((r) => (stays.has(r.id) ? [r.by] : [r.by, r.id])),
+    ]),
+  ];
   const removals = plan.remove.slice(0, MAX_WRITES);
   const upserts = plan.upsert.slice(0, MAX_WRITES - removals.length);
 
@@ -376,5 +407,6 @@ export async function syncCalendar<S extends SyncStore>(
   return {
     more: plan.remove.length + plan.upsert.length > removals.length + upserts.length,
     removed,
+    updated,
   };
 }

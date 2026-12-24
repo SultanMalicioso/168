@@ -6,9 +6,13 @@ import {
   LOCAL_DATA_CHANGED_EVENT,
   pullChanges,
 } from "@/lib/cloud-sync";
-import type { RemovedItems } from "@/lib/google-calendar-plan";
 import { syncGoogleCalendar, type GoogleSyncResult } from "@/lib/google-calendar.functions";
-import { hasRemoved, removedMessage, restoreRemoved } from "@/lib/google-calendar-undo";
+import {
+  changesMessage,
+  hasChanges,
+  undoChanges,
+  type GoogleChanges,
+} from "@/lib/google-calendar-undo";
 import type { Store } from "@/lib/time-store";
 
 /* ------------------------------------------------------------------ *
@@ -17,7 +21,7 @@ import type { Store } from "@/lib/time-store";
  * copy them to Google. The pending mark survives closing the app, so the
  * next visit finishes what was left.
  *
- * Google can't tell the browser that something was deleted there, so it also
+ * Google can't tell the browser that something changed there, so it also
  * checks when the app is opened or looked at again, and every few minutes.
  * ------------------------------------------------------------------ */
 
@@ -59,12 +63,12 @@ function schedule(ms: number) {
   }, ms);
 }
 
-/** Puts back what was deleted in Google; the next sync copies it there again. */
-function undo(removed: RemovedItems) {
+/** Puts back what came from Google; the next sync copies it there again. */
+function undo(changes: GoogleChanges) {
   try {
     const raw = localStorage.getItem(STORE_KEY);
     if (!raw) return;
-    const next = restoreRemoved(JSON.parse(raw) as Store, removed);
+    const next = undoChanges(JSON.parse(raw) as Store, changes);
     localStorage.setItem(STORE_KEY, JSON.stringify(next));
     window.dispatchEvent(new Event(CLOUD_UPDATED_EVENT));
     window.dispatchEvent(new CustomEvent(LOCAL_DATA_CHANGED_EVENT, { detail: { key: STORE_KEY } }));
@@ -74,11 +78,11 @@ function undo(removed: RemovedItems) {
   }
 }
 
-async function showRemoved(removed: RemovedItems) {
+async function showChanges(changes: GoogleChanges) {
   await pullChanges();
-  toast(removedMessage(removed), {
+  toast(changesMessage(changes), {
     duration: UNDO_MS,
-    action: { label: "Deshacer", onClick: () => undo(removed) },
+    action: { label: "Deshacer", onClick: () => undo(changes) },
   });
 }
 
@@ -87,20 +91,25 @@ async function run(): Promise<GoogleSyncResult> {
   /* Cleared first: a save during the run marks it as pending again. */
   setPending(false);
   let result: GoogleSyncResult = "more";
-  const removed: RemovedItems = { tasks: [], activities: [] };
+  const changes: GoogleChanges = {
+    removed: { tasks: [], activities: [] },
+    updated: { tasks: [], activities: [] },
+  };
   try {
     for (let i = 0; result === "more" && i < MAX_RUNS; i++) {
       const reply = await syncGoogleCalendar({ data: { timeZone } });
       result = reply.result;
-      removed.tasks.push(...(reply.removed?.tasks ?? []));
-      removed.activities.push(...(reply.removed?.activities ?? []));
+      for (const kind of ["removed", "updated"] as const) {
+        changes[kind].tasks.push(...((reply[kind]?.tasks ?? []) as never[]));
+        changes[kind].activities.push(...(reply[kind]?.activities ?? []));
+      }
     }
   } catch (e) {
     setPending(true);
     throw e;
   } finally {
     lastRunAt = Date.now();
-    if (hasRemoved(removed)) await showRemoved(removed);
+    if (hasChanges(changes)) await showChanges(changes);
   }
   if (result === "more" || result === "busy") setPending(true);
   if (result === "busy") schedule(BUSY_MS);
@@ -129,7 +138,7 @@ export function stopGoogleSync() {
   setPending(false);
 }
 
-/** Looks for deletions made in Google. */
+/** Looks for changes made in Google. */
 async function check() {
   if (off || checking || inFlight || timer || document.visibilityState !== "visible") return;
   const wait = lastRunAt + MIN_CHECK_GAP_MS - Date.now();

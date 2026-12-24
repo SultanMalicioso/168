@@ -2,12 +2,14 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyDeletions,
+  applyEdits,
   desiredEvents,
   eventIdOf,
   findDeletions,
   planSync,
   todayIn,
 } from "./google-calendar-plan";
+import type { GoogleEvent } from "./google-calendar-plan";
 import type { Activity, Task } from "./time-store";
 
 const TZ = "America/Argentina/Buenos_Aires";
@@ -132,7 +134,7 @@ describe("planSync", () => {
     tasks: Task[],
     existing: ReturnType<typeof events>,
     today = TODAY,
-  ) => planSync({ activities, tasks }, existing, TZ, today);
+  ) => planSync({ activities, tasks }, existing, TZ, new Date(`${today}T15:00:00Z`));
 
   it("does nothing when the calendar is up to date", () => {
     const existing = events([activity()], [task()]);
@@ -227,7 +229,7 @@ describe("deletions made in Google", () => {
   });
 
   it("the past of an ended series stays in Google", () => {
-    const p = planSync({ activities: [], tasks: [] }, until("20261222"), TZ, TODAY);
+    const p = planSync({ activities: [], tasks: [] }, until("20261222"), TZ, NOW);
     assert.deepEqual(p, { upsert: [], remove: [], keep: [] });
   });
 
@@ -262,5 +264,165 @@ describe("deletions made in Google", () => {
       tasks: [{ id: "t1", name: "Entregar" }],
       activities: store.activities.slice(0, 2),
     });
+  });
+});
+
+describe("changes made in Google", () => {
+  const NOW = new Date("2026-12-23T13:00:00Z");
+  /** As Google answers: with the offset, whatever 168 sent. */
+  const answered = (e: GoogleEvent): GoogleEvent => {
+    const time = (t: GoogleEvent["start"]) =>
+      "dateTime" in t ? { ...t, dateTime: `${t.dateTime}-03:00` } : t;
+    return { ...e, start: time(e.start), end: time(e.end) };
+  };
+  const times = (day: string, start: string, end: string, endDay = day) => ({
+    start: { dateTime: `${day}T${start}:00`, timeZone: TZ },
+    end: { dateTime: `${endDay}T${end}:00`, timeZone: TZ },
+  });
+  /** Runs the edit on the event at `index` and returns what 168 ends up with. */
+  const edit = (a: Activity[], t: Task[], changes: Record<number, Partial<GoogleEvent>>) => {
+    const existing = events(a, t).map((e, i) => answered({ ...e, ...changes[i] }));
+    return applyEdits({ goals: [], activities: a, tasks: t }, existing, TZ, NOW);
+  };
+  const untouched = (r: ReturnType<typeof edit>, a: Activity[], t: Task[] = []) => {
+    assert.deepEqual(r.updated, { tasks: [], activities: [] });
+    assert.deepEqual([r.store.activities, r.store.tasks], [a, t]);
+  };
+  const schedule = (a: Activity) => [a.name, a.dayIndices, a.startTime, a.dayStartTimes];
+
+  it("nothing changed: nothing comes back, in any kind of event", () => {
+    const a = [
+      activity(),
+      activity({ id: "a2", dayStartTimes: { "2": "19:30" } }),
+      activity({ id: "a3", permanent: false, weekStart: "2026-12-28", hoursPerDay: 1 / 3 }),
+      activity({ id: "a4", startTime: "23:30", hoursPerDay: 8, dayIndices: [6] }),
+      activity({ id: "a5", name: "  con espacios " }),
+    ];
+    const t = [
+      task(),
+      task({ id: "t2", dueTime: "18:00", status: "completed" }),
+      task({ id: "t3", startTime: "10:00", dueTime: "12:00" }),
+      task({ id: "t4", startTime: "23:50", estimatedMinutes: 45 }),
+    ];
+    untouched(edit(a, t, {}), a, t);
+  });
+
+  it("a weekly activity: name, time, length and days", () => {
+    const { store, updated } = edit([activity()], [], {
+      0: {
+        summary: "Yoga",
+        ...times("2026-12-08", "18:15", "19:45"),
+        recurrence: ["RRULE:FREQ=WEEKLY;WKST=MO;BYDAY=TH,TU"],
+      },
+    });
+    const [a] = store.activities;
+    assert.deepEqual(schedule(a), ["Yoga", [1, 3], "18:15", undefined]);
+    assert.deepEqual([a.hoursPerDay, a.daysPerWeek], [1.5, 2]);
+    assert.deepEqual(updated.activities, [activity()]);
+  });
+
+  it("only the days of the event that changed", () => {
+    const a = activity({ dayStartTimes: { "2": "19:30" } });
+    const { store } = edit([a], [], { 1: times("2026-12-09", "20:00", "21:00") });
+    assert.deepEqual(schedule(store.activities[0]), [
+      "Gimnasio",
+      [0, 2],
+      "08:00",
+      { "2": "20:00" },
+    ]);
+  });
+
+  it("one day of a one-week activity moves to another day", () => {
+    const a = activity({ permanent: false, weekStart: "2026-12-28" });
+    const { store } = edit([a], [], { 1: times("2026-12-31", "10:00", "11:00") });
+    const [b] = store.activities;
+    assert.deepEqual(schedule(b), ["Gimnasio", [0, 3], "08:00", { "3": "10:00" }]);
+    /* And its week, if it has a single day. */
+    const single = activity({ permanent: false, weekStart: "2026-12-28", dayIndices: [0] });
+    const moved = edit([single], [], { 0: times("2027-01-06", "08:00", "09:00") });
+    assert.equal(moved.store.activities[0].weekStart, "2027-01-04");
+    assert.deepEqual(moved.store.activities[0].dayIndices, [2]);
+  });
+
+  it("leaves alone what 168 can't represent", () => {
+    const weekly = [activity()];
+    for (const change of [
+      { recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"] },
+      { recurrence: ["RRULE:FREQ=MONTHLY;BYDAY=1MO"] },
+      { recurrence: undefined },
+      { start: { date: "2026-12-07" }, end: { date: "2026-12-08" } },
+    ]) {
+      untouched(edit(weekly, [], { 0: { summary: "Otro", ...change } }), weekly);
+    }
+    const week = [activity({ permanent: false, weekStart: "2026-12-28" })];
+    /* Longer just one day, onto another of its days, to another week. */
+    untouched(edit(week, [], { 0: times("2026-12-28", "08:00", "10:00") }), week);
+    untouched(edit(week, [], { 0: times("2026-12-30", "18:00", "19:00") }), week);
+    untouched(edit(week, [], { 0: times("2027-01-04", "08:00", "09:00") }), week);
+    const t = [task()];
+    untouched(edit([], t, { 0: { recurrence: ["RRULE:FREQ=DAILY"] } }), [], t);
+    untouched(edit([], t, { 0: { end: { date: "2026-12-27" } } }), [], t);
+  });
+
+  it("the length changes when it changed in all of its events", () => {
+    const { store } = edit([activity({ permanent: false, weekStart: "2026-12-28" })], [], {
+      0: times("2026-12-28", "08:00", "10:00"),
+      1: times("2026-12-30", "08:00", "10:00"),
+    });
+    assert.equal(store.activities[0].hoursPerDay, 2);
+  });
+
+  it("tasks keep the kind of time they had", () => {
+    const after = (over: Partial<Task>, change: Partial<GoogleEvent>) => {
+      const t = edit([], [task(over)], { 0: change }).store.tasks[0];
+      return [t.name, t.dueDate, t.startTime, t.dueTime, t.estimatedMinutes];
+    };
+    const at = times("2026-12-26", "15:00", "16:00");
+    const day = "2026-12-26";
+    assert.deepEqual(after({}, at), ["Entregar", day, "15:00", undefined, 60]);
+    assert.deepEqual(after({ dueTime: "18:00" }, at), ["Entregar", day, undefined, "15:00", 60]);
+    assert.deepEqual(after({ startTime: "09:00", dueTime: "10:00" }, at), [
+      "Entregar",
+      day,
+      "15:00",
+      "16:00",
+      undefined,
+    ]);
+    assert.deepEqual(
+      after({ startTime: "09:00" }, { start: { date: day }, end: { date: "2026-12-27" } }),
+      ["Entregar", day, undefined, undefined, undefined],
+    );
+    assert.equal(after({ status: "completed" }, { summary: "✓ Listo" })[0], "Listo");
+    assert.equal(after({ status: "completed" }, { summary: "Entregar" })[0], "Entregar");
+    assert.equal(after({}, { summary: "" })[0], "Entregar");
+  });
+
+  it("168 wins if it changed too", () => {
+    const old = answered({ ...events([], [task()])[0], summary: "Desde Google" });
+    const t = [task({ name: "Desde 168" })];
+    const r = applyEdits({ goals: [], activities: [], tasks: t }, [old], TZ, NOW);
+    assert.deepEqual(r.store.tasks, t);
+  });
+
+  it("a series edited from a date on is an edit, not a deletion", () => {
+    const [series] = events([activity()]);
+    const cut = answered({
+      ...series,
+      recurrence: ["RRULE:FREQ=WEEKLY;UNTIL=20261227T105959Z;BYDAY=MO,WE"],
+    });
+    const rest = answered({
+      ...series,
+      id: `${series.id}_R20261228T110000`,
+      ...times("2026-12-28", "20:00", "21:00"),
+    });
+    const store = { goals: [], activities: [activity()], tasks: [] };
+    assert.deepEqual(findDeletions(store, [cut, rest], [series.id], TZ, NOW).ended, []);
+    const r = applyEdits(store, [cut, rest], TZ, NOW);
+    assert.equal(r.store.activities[0].startTime, "20:00");
+    assert.deepEqual(r.replaced, [{ id: series.id, by: rest.id }]);
+    /* Deleting the activity in 168 takes both halves away. */
+    const open = { ...cut, recurrence: ["RRULE:FREQ=WEEKLY;UNTIL=20270301T105959Z;BYDAY=MO,WE"] };
+    const p = planSync({ activities: [], tasks: [] }, [open, rest], TZ, NOW);
+    assert.deepEqual(p.remove, [series.id, rest.id]);
   });
 });

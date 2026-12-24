@@ -1,10 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Json } from "@/integrations/supabase/types";
-import type { RemovedItems } from "@/lib/google-calendar-plan";
+import type { RemovedItems, UpdatedItems } from "@/lib/google-calendar-plan";
 import type { Store } from "@/lib/time-store";
 
-/* Server functions of the Google Calendar link: 168 → Google, plus deletions made in Google. */
+/* Server functions of the Google Calendar link: 168 → Google, plus what the user deletes or changes in Google. */
 
 export type GoogleCalendarProblem = "revoked" | "calendar_missing";
 
@@ -171,7 +171,7 @@ export const finishGoogleCalendar = createServerFn({ method: "POST" })
 
 /**
  * Copies the account's saved activities and tasks to the "168" calendar, and
- * deletes in 168 what the user deleted there.
+ * brings to 168 what the user deleted or changed there.
  */
 export const syncGoogleCalendar = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -180,7 +180,10 @@ export const syncGoogleCalendar = createServerFn({ method: "POST" })
     return { timeZone: parseTimeZone(input.timeZone) };
   })
   .handler(
-    async ({ data, context }): Promise<{ result: GoogleSyncResult; removed?: RemovedItems }> => {
+    async ({
+      data,
+      context,
+    }): Promise<{ result: GoogleSyncResult; removed?: RemovedItems; updated?: UpdatedItems }> => {
       await limit("gcal-sync", context.userId, 90);
       const google = await import("@/lib/google-calendar.server");
       const { lockConnection, readConnection, unlockConnection } =
@@ -224,7 +227,7 @@ export const syncGoogleCalendar = createServerFn({ method: "POST" })
         if (!row || !saved || !Array.isArray(saved.activities)) return { result: "done" };
 
         const accessToken = await google.refreshAccessToken(credentials, connection.refresh_token);
-        const { more, removed } = await google.syncCalendar({
+        const { more, removed, updated } = await google.syncCalendar({
           accessToken,
           calendarId: connection.calendar_id,
           timeZone: data.timeZone,
@@ -251,7 +254,7 @@ export const syncGoogleCalendar = createServerFn({ method: "POST" })
         if (!more) {
           await save({ last_synced_at: new Date().toISOString(), time_zone: data.timeZone });
         }
-        return { result: more ? "more" : "done", removed };
+        return { result: more ? "more" : "done", removed, updated };
       } catch (e) {
         if (e instanceof google.StoreChangedError) return { result: "more" };
         const problem =
