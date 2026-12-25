@@ -13,7 +13,7 @@ import {
   syncCalendar,
 } from "./google-calendar.server";
 import type { GoogleEvent } from "./google-calendar-plan";
-import { restoreRemoved } from "./google-calendar-undo";
+import { undoChanges, type GoogleChanges } from "./google-calendar-undo";
 import type { Activity, Store, Task } from "./time-store";
 
 const creds = { clientId: "id", clientSecret: "secret" };
@@ -38,7 +38,12 @@ function fakeGoogle() {
       /* Two events per page. */
       const from = Number(url.searchParams.get("pageToken") ?? 0);
       return json(200, {
-        items: items.slice(from, from + 2),
+        /* Google answers with the offset. */
+        items: items.slice(from, from + 2).map((e) => ({
+          ...e,
+          start: "dateTime" in e.start ? { dateTime: `${e.start.dateTime}Z` } : e.start,
+          end: "dateTime" in e.end ? { dateTime: `${e.end.dateTime}Z` } : e.end,
+        })),
         ...(from + 2 < items.length ? { nextPageToken: String(from + 2) } : {}),
       });
     }
@@ -50,6 +55,13 @@ function fakeGoogle() {
       return new Response(null, { status: 204 });
     }
     const body = JSON.parse(String(init?.body)) as GoogleEvent;
+    if (method === "PATCH") {
+      const time = (t: object) =>
+        Object.fromEntries(Object.entries(t).filter(([, v]) => v !== null));
+      const merged = { ...events.get(id!), ...body, start: time(body.start), end: time(body.end) };
+      events.set(id!, merged as GoogleEvent);
+      return json(200, merged);
+    }
     if (method === "POST" && events.has(body.id)) return json(409, {});
     events.set(body.id, body);
     return json(200, body);
@@ -64,6 +76,9 @@ function fakeGoogle() {
         ...named(name),
         recurrence: [`RRULE:FREQ=WEEKLY;UNTIL=${until};BYDAY=MO`],
       }),
+    userEdits: (name: string, change: object) =>
+      events.set(named(name).id, { ...named(name), ...change }),
+    userAdds: (e: GoogleEvent) => events.set(e.id, e),
     hideFromList: (name: string) => hidden.add(named(name).id),
     writes,
     live: () => [...events.values()].filter((e) => e.status !== "cancelled"),
@@ -122,12 +137,14 @@ function account(activities: Activity[], tasks: Task[] = []) {
   return { state, run };
 }
 const nothing = { tasks: [], activities: [] };
+const undone = (store: unknown, changes: Partial<GoogleChanges>) =>
+  undoChanges(store as Store, { removed: nothing, updated: nothing, ...changes }) as never;
 
 describe("syncCalendar", () => {
   it("copies everything once and repeating it writes nothing", async () => {
     const g = fakeGoogle();
     const me = account([activity], tasks(4));
-    assert.deepEqual(await me.run(g), { more: false, removed: nothing });
+    assert.deepEqual(await me.run(g), { more: false, removed: nothing, updated: nothing });
     assert.equal(g.live().length, 5);
     g.writes.length = 0;
     await me.run(g);
@@ -152,8 +169,8 @@ describe("syncCalendar", () => {
   it("splits a big copy in several runs", async () => {
     const g = fakeGoogle();
     const me = account([], tasks(200));
-    assert.deepEqual(await me.run(g), { more: true, removed: nothing });
-    assert.deepEqual(await me.run(g), { more: false, removed: nothing });
+    assert.deepEqual(await me.run(g), { more: true, removed: nothing, updated: nothing });
+    assert.deepEqual(await me.run(g), { more: false, removed: nothing, updated: nothing });
     assert.equal(g.live().length, 200);
   });
 
@@ -185,7 +202,7 @@ describe("syncCalendar", () => {
     assert.deepEqual((await me.run(g)).removed, nothing);
     assert.equal(g.live().length, 1);
 
-    me.state.store = restoreRemoved(me.state.store as unknown as Store, removed) as never;
+    me.state.store = undone(me.state.store, { removed });
     assert.deepEqual((await me.run(g)).removed, nothing);
     assert.deepEqual((await me.run(g)).removed, nothing);
     assert.equal(g.live().length, 3);
@@ -202,7 +219,7 @@ describe("syncCalendar", () => {
     /* Its past stays there. */
     await me.run(g);
     assert.equal(g.live().length, 1);
-    me.state.store = restoreRemoved(me.state.store as unknown as Store, removed) as never;
+    me.state.store = undone(me.state.store, { removed });
     for (let i = 0; i < 2; i++) assert.deepEqual((await me.run(g)).removed, nothing);
     assert.deepEqual(g.live()[0].recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=MO"]);
   });
@@ -228,6 +245,84 @@ describe("syncCalendar", () => {
     me.state.changedMeanwhile = false;
     assert.equal((await me.run(g)).removed.activities.length, 1);
   });
+});
+
+describe("changes made in Google", () => {
+  const utc = (day: string, start: string, end: string) => ({
+    start: { dateTime: `${day}T${start}:00`, timeZone: "UTC" },
+    end: { dateTime: `${day}T${end}:00`, timeZone: "UTC" },
+  });
+  const shown = (g: ReturnType<typeof fakeGoogle>) =>
+    g.live().map((e) => [e.summary, "dateTime" in e.start && e.start.dateTime.slice(11, 16)]);
+
+  it("bring them to 168 once, keep the event's color, and can be undone", async () => {
+    const g = fakeGoogle();
+    const me = account([activity], tasks(1));
+    await me.run(g);
+    g.userEdits("Tarea 0", {
+      summary: "Dentista",
+      colorId: "5",
+      ...utc("2026-12-29", "15:00", "16:00"),
+    });
+    const { updated, removed } = await me.run(g);
+    assert.deepEqual(removed, nothing);
+    assert.deepEqual(updated.tasks, tasks(1));
+    const [t] = me.state.store.tasks;
+    assert.deepEqual([t.name, t.dueDate, t.startTime], ["Dentista", "2026-12-29", "15:00"]);
+    assert.equal((g.live()[1] as unknown as { colorId: string }).colorId, "5");
+
+    g.writes.length = 0;
+    assert.deepEqual((await me.run(g)).updated, nothing);
+    assert.deepEqual(g.writes, []);
+
+    me.state.store = undone(me.state.store, { updated });
+    for (let i = 0; i < 2; i++) assert.deepEqual((await me.run(g)).updated, nothing);
+    assert.deepEqual(shown(g), [
+      ["Leer", "08:00"],
+      ["Tarea 0", false],
+    ]);
+  });
+
+  it("moving a series replaces its event, and undoing it puts the old one back", async () => {
+    const g = fakeGoogle();
+    const me = account([activity]);
+    await me.run(g);
+    g.userEdits("Leer", utc("2026-12-21", "20:00", "21:00"));
+    const { updated } = await me.run(g);
+    assert.equal(me.state.store.activities[0].startTime, "20:00");
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual(await me.run(g), { more: false, removed: nothing, updated: nothing });
+    assert.deepEqual(shown(g), [["Leer", "20:00"]]);
+    me.state.store = undone(me.state.store, { updated });
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual(await me.run(g), { more: false, removed: nothing, updated: nothing });
+    assert.deepEqual(shown(g), [["Leer", "08:00"]]);
+  });
+
+  for (const [what, change, time] of [
+    ["renamed", { summary: "Novela" }, "08:00"],
+    ["moved", utc("2026-12-28", "20:00", "21:00"), "20:00"],
+  ] as const) {
+    it(`a series ${what} from a date on ends up as a single one`, async () => {
+      const g = fakeGoogle();
+      const me = account([activity]);
+      await me.run(g);
+      const whole = g.live()[0];
+      g.userEnds("Leer", "20261227T235959Z");
+      g.userAdds({
+        ...whole,
+        ...utc("2026-12-28", "08:00", "09:00"),
+        ...change,
+        id: `${whole.id}_R20261228T080000`,
+      });
+      const { updated, removed } = await me.run(g);
+      assert.deepEqual([removed, updated.activities.length], [nothing, 1]);
+      const name = "summary" in change ? change.summary : "Leer";
+      assert.deepEqual(shown(g), [[name, time]]);
+      assert.deepEqual(g.live()[0].recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=MO"]);
+      assert.deepEqual(await me.run(g), { more: false, removed: nothing, updated: nothing });
+    });
+  }
 });
 
 describe("OAuth", () => {

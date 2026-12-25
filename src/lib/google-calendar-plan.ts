@@ -7,8 +7,8 @@ import {
   type Store,
   type Task,
 } from "@/lib/time-store";
-import { parseTime } from "@/lib/schedule-conflicts";
-import { trashTask } from "@/lib/task-utils";
+import { formatTime, parseTime } from "@/lib/schedule-conflicts";
+import { trashTask, updateTask } from "@/lib/task-utils";
 
 /* ------------------------------------------------------------------ *
  * What the "168" calendar in Google should contain (pure, server only).
@@ -23,6 +23,11 @@ import { trashTask } from "@/lib/task-utils";
  * Deleting an event in Google deletes it in 168 too. To tell that apart from
  * 168's own deletions, each sync remembers which events it left there: one
  * that was there, is still planned and is now gone was deleted by the user.
+ *
+ * Names and times changed in Google come back too. Each event carries a hash of
+ * what 168 wrote: if 168 would write the same today but the event says something
+ * else, the user changed it there. If both changed, 168 wins. What 168 can't
+ * represent (every two weeks, a single date of a series…) stays only in Google.
  * ------------------------------------------------------------------ */
 
 const DAY_MS = 86_400_000;
@@ -66,6 +71,12 @@ interface Planned {
 export interface RemovedItems {
   tasks: { id: string; name: string }[];
   /** As they were, so the deletion can be undone. */
+  activities: Activity[];
+}
+
+/** What changed in 168 because the user changed it in Google, as it was before. */
+export interface UpdatedItems {
+  tasks: Task[];
   activities: Activity[];
 }
 
@@ -276,19 +287,75 @@ function seriesEnd(e: GoogleEvent, timeZone: string): string | null {
     : `${m[1]}-${m[2]}-${m[3]}T23:59`;
 }
 
-/** Whether the user ended the series and nothing is left to come. */
-function isCutShort(existing: GoogleEvent, planned: Planned, timeZone: string, now: Date) {
-  if (!planned.event.recurrence || !("days" in planned.source)) return false;
-  const end = seriesEnd(existing, timeZone);
-  if (!end) return false;
-  const start = "dateTime" in planned.event.start ? planned.event.start.dateTime.slice(10, 16) : "";
+/** Date and time on the user's clock; null for an all-day event. */
+function localTime(t: EventTime, timeZone: string): string | null {
+  if (!("dateTime" in t) || !t.dateTime) return null;
+  /* Google answers with an offset; 168 writes the user's clock as is. */
+  return /(Z|[+-]\d{2}:\d{2})$/.test(t.dateTime)
+    ? localMinute(new Date(t.dateTime), timeZone)
+    : t.dateTime.slice(0, 16);
+}
+
+const weekdayOf = (day: string) => (new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7;
+
+/** Days of a plain weekly (or daily) repetition; null if it is anything else. */
+function weeklyDays(e: GoogleEvent, startDay: string): number[] | null {
+  const rules = (e.recurrence ?? []).filter((r) => !r.startsWith("EXDATE"));
+  if (rules.length !== 1 || !rules[0].startsWith("RRULE:")) return null;
+  const parts = Object.fromEntries(
+    rules[0]
+      .slice("RRULE:".length)
+      .split(";")
+      .map((p) => p.split("=")),
+  ) as Record<string, string | undefined>;
+  const { FREQ, INTERVAL = "1", BYDAY: byDay, WKST: _wkst, UNTIL: _until, ...others } = parts;
+  if (INTERVAL !== "1" || Object.keys(others).length > 0) return null;
+  if (FREQ === "DAILY" && !byDay) return [0, 1, 2, 3, 4, 5, 6];
+  if (FREQ !== "WEEKLY") return null;
+  const days = byDay ? byDay.split(",").map((d) => BYDAY.indexOf(d)) : [weekdayOf(startDay)];
+  return days.includes(-1) ? null : days.sort((x, y) => x - y);
+}
+
+/** Whether the user ended this series and nothing is left to come. */
+function isOver(e: GoogleEvent, timeZone: string, now: Date): boolean {
+  const end = seriesEnd(e, timeZone);
+  const start = e.start && localTime(e.start, timeZone);
+  if (!end || !start) return false;
   const from = localMinute(now, timeZone);
+  const days = weeklyDays(e, start.slice(0, 10));
+  if (!days) return end <= from;
   for (let i = 0; i <= 7; i++) {
     const day = addDays(from.slice(0, 10), i);
-    const weekday = (new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7;
-    if (planned.source.days.includes(weekday) && day + start > from) return day + start > end;
+    const next = day + start.slice(10);
+    if (days.includes(weekdayOf(day)) && next > from) return next > end;
   }
   return false;
+}
+
+/**
+ * Editing "this and following events" ends the series and starts another one,
+ * with the id "<id>_R<date>" and a copy of its properties.
+ */
+const continues = (e: GoogleEvent, id: string) =>
+  !e.recurringEventId && e.id !== id && e.id.startsWith(`${id}_R`);
+
+function continuationOf(
+  planned: GoogleEvent,
+  existing: GoogleEvent[],
+  timeZone: string,
+): GoogleEvent | undefined {
+  const { key } = planned.extendedProperties.private;
+  return existing
+    .filter(
+      (e) =>
+        e.recurrence &&
+        !seriesEnd(e, timeZone) &&
+        (continues(e, planned.id) ||
+          (!e.recurringEventId &&
+            e.id !== planned.id &&
+            e.extendedProperties?.private?.["key"] === key)),
+    )
+    .sort((a, b) => (a.id < b.id ? 1 : -1))[0];
 }
 
 export interface GoogleDeletions {
@@ -316,7 +383,9 @@ export function findDeletions(
     const found = byId.get(id);
     if (!found) {
       if (before.has(id)) out.missing.push(id);
-    } else if (isCutShort(found, planned, timeZone, now)) {
+    } else if (planned.event.recurrence && isOver(found, timeZone, now)) {
+      /* Edited from a date on, not deleted. */
+      if (continuationOf(planned.event, existing, timeZone)) continue;
       if (before.has(id)) out.ended.push(id);
       else if (known) out.revived.push(id);
     }
@@ -371,6 +440,213 @@ export function applyDeletions<S extends Plannable>(
   return { store: { ...next, activities }, removed };
 }
 
+/* ---------------- changes made in Google ---------------- */
+
+/** What an event says, in the user's clock, whoever wrote it. */
+interface Reading {
+  name: string;
+  day: string;
+  /** Minutes after midnight; null for all day. */
+  start: number | null;
+  minutes: number;
+  /** Weekdays it repeats on; null if it doesn't repeat. */
+  days: number[] | null;
+}
+
+const DAY_MINUTES = 24 * 60;
+const minutesOf = (local: string) => Date.parse(`${local}:00Z`) / 60_000;
+
+/** Null for anything 168 can't represent. */
+function read(e: GoogleEvent, timeZone: string): Reading | null {
+  if (!e.start || !e.end) return null;
+  const name = text(e.summary, 200);
+  const from = localTime(e.start, timeZone);
+  const to = localTime(e.end, timeZone);
+  if (from && to) {
+    const day = from.slice(0, 10);
+    const minutes = minutesOf(to) - minutesOf(from);
+    const days = e.recurrence ? weeklyDays(e, day) : null;
+    if ((e.recurrence && !days) || minutes <= 0 || minutes > DAY_MINUTES) return null;
+    return { name, day, start: parseTime(from.slice(11)), minutes, days };
+  }
+  if (!("date" in e.start) || !("date" in e.end) || e.recurrence) return null;
+  if (!isDate(e.start.date) || e.end.date !== addDays(e.start.date, 1)) return null;
+  return { name, day: e.start.date, start: null, minutes: DAY_MINUTES, days: null };
+}
+
+interface Edit {
+  source: Source;
+  before: Reading;
+  after: Reading;
+}
+
+function editedTask(t: Task, { before, after }: Edit): Partial<Task> | null {
+  if (after.days) return null;
+  const patch: Partial<Task> = {};
+  const done = t.status === "completed";
+  const name = done ? after.name.replace(/^✓\s*/, "") : after.name;
+  if (name && after.name !== before.name && name !== t.name) patch.name = name;
+  if (after.day !== before.day) patch.dueDate = after.day;
+  if (after.start === before.start && after.minutes === before.minutes) return patch;
+
+  if (after.start === null) return { ...patch, startTime: undefined, dueTime: undefined };
+
+  const hadStart = parseTime(t.startTime) !== null;
+  const hadDue = parseTime(t.dueTime) !== null;
+  if (hadStart && hadDue) {
+    const due = after.start + after.minutes;
+    if (due >= DAY_MINUTES) return null;
+    return { ...patch, startTime: formatTime(after.start), dueTime: formatTime(due) };
+  }
+  patch[hadDue ? "dueTime" : "startTime"] = formatTime(after.start);
+  const usual = Math.round(Number(t.estimatedMinutes) || 0) || DEFAULT_TASK_MINUTES;
+  if (after.minutes !== usual) patch.estimatedMinutes = after.minutes;
+  return patch;
+}
+
+/** `minutes` is the length of all its events in Google; null if they differ. */
+function editedActivity(
+  a: Activity,
+  edits: Edit[],
+  minutes: number | null,
+  thisWeek: string,
+): Activity {
+  let next = a;
+  const all = [...activityDays(a)];
+  const daysOf = (e: Edit) => ("days" in e.source ? e.source.days : []);
+  const fixed = new Set(all.filter((d) => !edits.some((e) => daysOf(e).includes(d))));
+
+  for (const edit of edits) {
+    const { before, after } = edit;
+    const from = daysOf(edit);
+    const only = from.length === all.length;
+    const week = mondayKeyOf(after.day);
+    const to = a.permanent ? after.days : after.days ? null : [weekdayOf(after.day)];
+    const otherWeek = !a.permanent && week !== mondayKeyOf(before.day);
+
+    /* 168 has one length for every day, one time per day and one week. */
+    const fits =
+      to &&
+      after.start !== null &&
+      (after.minutes === before.minutes || after.minutes === minutes) &&
+      !to.some((d) => fixed.has(d)) &&
+      (!otherWeek || (only && week >= thisWeek));
+    if (!fits) {
+      from.forEach((d) => fixed.add(d));
+      continue;
+    }
+
+    if (after.name && after.name !== before.name) next = { ...next, name: after.name };
+    if (after.minutes !== before.minutes) next = { ...next, hoursPerDay: after.minutes / 60 };
+    if (otherWeek) next = { ...next, weekStart: week };
+
+    const moved = to.join() !== from.join();
+    if (!moved && after.start === before.start) continue;
+    const time = formatTime(after.start!);
+    if (only) {
+      next = { ...next, startTime: time, dayStartTimes: undefined };
+    } else {
+      const times = Object.entries(next.dayStartTimes ?? {}).filter(
+        ([d]) => !from.includes(Number(d)),
+      );
+      next = {
+        ...next,
+        dayStartTimes: {
+          ...Object.fromEntries(times),
+          ...Object.fromEntries(to.map((d) => [d, time])),
+        },
+      };
+    }
+    if (moved) {
+      const days = new Set([...activityDays(next)].filter((d) => !from.includes(d)).concat(to));
+      next = { ...next, dayIndices: [...days].sort((x, y) => x - y), daysPerWeek: days.size };
+    }
+  }
+  return next;
+}
+
+export interface GoogleEdits<S> {
+  store: S;
+  updated: UpdatedItems;
+  /** Series replaced by the user's edit "from this one on": 168 rewrites them whole. */
+  replaced: { id: string; by: string }[];
+}
+
+/** Brings to 168 the names and times the user changed in Google. */
+export function applyEdits<S extends Plannable>(
+  store: S,
+  existing: GoogleEvent[],
+  timeZone: string,
+  now: Date,
+): GoogleEdits<S> {
+  const today = todayIn(timeZone, now);
+  const byId = new Map(existing.map((e) => [e.id, e]));
+  const updated: UpdatedItems = { tasks: [], activities: [] };
+  const edits = new Map<string, Edit[]>();
+  const lengths = new Map<string, Set<number>>();
+  const splits: { id: string; by: string; owner: string; stale: boolean }[] = [];
+  const ownerOf = (s: Source) => ("taskId" in s ? `t:${s.taskId}` : `a:${s.activityId}`);
+
+  for (const { event, source } of plannedEvents(store, timeZone, today)) {
+    const found = byId.get(event.id);
+    if (!found) continue;
+    const owner = ownerOf(source);
+    const split =
+      event.recurrence && isOver(found, timeZone, now)
+        ? continuationOf(event, existing, timeZone)
+        : undefined;
+    /* 168 changed it too since it last wrote it: 168 wins. */
+    const stale =
+      found.extendedProperties?.private?.["hash"] !== event.extendedProperties.private["hash"];
+    if (split) splits.push({ id: event.id, by: split.id, owner, stale });
+
+    const before = read(event, timeZone);
+    /* A series with an end the user chose isn't one of ours any more. */
+    const live = split ?? (seriesEnd(found, timeZone) ? undefined : found);
+    const after = live && read(live, timeZone);
+    if (!before || stale) continue;
+    const seen = lengths.get(owner) ?? new Set<number>();
+    lengths.set(owner, seen.add((after ?? before).minutes));
+    if (!after || JSON.stringify(after) === JSON.stringify(before)) continue;
+    edits.set(owner, [...(edits.get(owner) ?? []), { source, before, after }]);
+  }
+
+  let next = store;
+  const changed = new Set<string>();
+  for (const [owner, list] of edits) {
+    const id = owner.slice(2);
+    if (owner.startsWith("t:")) {
+      const task = allTasks(store).find((t) => t.id === id);
+      const patch = task && editedTask(task, list[0]);
+      if (!task || !patch || Object.keys(patch).length === 0) continue;
+      next = updateTask(next as unknown as Store, id, patch) as unknown as S;
+      updated.tasks.push(task);
+    } else {
+      const activity = next.activities.find((a) => a.id === id);
+      if (!activity) continue;
+      const seen = [...(lengths.get(owner) ?? [])];
+      const edited = editedActivity(
+        activity,
+        list,
+        seen.length === 1 ? seen[0] : null,
+        mondayKeyOf(today),
+      );
+      if (edited === activity) continue;
+      next = { ...next, activities: next.activities.map((a) => (a.id === id ? edited : a)) };
+      updated.activities.push(activity);
+    }
+    changed.add(owner);
+  }
+
+  return {
+    store: next,
+    updated,
+    replaced: splits
+      .filter((x) => x.stale || changed.has(x.owner))
+      .map(({ id, by }) => ({ id, by })),
+  };
+}
+
 /* ---------------- what has to change ---------------- */
 
 /**
@@ -382,8 +658,9 @@ export function planSync(
   store: Plannable,
   existing: GoogleEvent[],
   timeZone: string,
-  today: string,
+  now: Date,
 ): SyncPlan {
+  const today = todayIn(timeZone, now);
   const desired = desiredEvents(store, timeZone, today);
   const wanted = new Set(desired.map((e) => e.id));
   const trashed = new Set(
@@ -396,11 +673,7 @@ export function planSync(
   const ours = ownEvents(existing);
 
   /* The past of a series the user ended is theirs: it stays. */
-  const ended = new Set(
-    existing
-      .filter((e) => (seriesEnd(e, timeZone)?.slice(0, 10) ?? "9999") <= today)
-      .map((e) => e.id),
-  );
+  const ended = new Set(existing.filter((e) => isOver(e, timeZone, now)).map((e) => e.id));
 
   const upsert = desired
     .filter((e) => ours.get(e.id)?.["hash"] !== e.extendedProperties.private["hash"])
@@ -414,6 +687,13 @@ export function planSync(
       return !props["until"] || props["until"] >= historyBefore;
     })
     .map(([id]) => id);
+
+  /* What continues a series that is no longer planned goes with it. */
+  for (const e of existing) {
+    const key = e.extendedProperties?.private?.["key"];
+    if (!key || wanted.has(eventIdOf(key)) || ended.has(e.id)) continue;
+    if (continues(e, eventIdOf(key))) remove.push(e.id);
+  }
 
   return { upsert, remove, keep: [...ours.keys()].filter((id) => wanted.has(id)) };
 }
