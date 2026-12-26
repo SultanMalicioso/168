@@ -125,6 +125,8 @@ export function ActivityForm({
   );
   const [showGoalForm, setShowGoalForm] = useState(false);
   const [confirmConflicts, setConfirmConflicts] = useState(false);
+  /** Missing times are only pointed out after trying to save. */
+  const [triedToSave, setTriedToSave] = useState(false);
   const startTimeRef = useRef<HTMLInputElement>(null);
 
   const daysPerWeek = dayIndices.length;
@@ -159,6 +161,10 @@ export function ActivityForm({
     return Object.keys(out).length > 0 ? out : undefined;
   })();
   const hasAnyTime = !!startTime || !!dayStartTimes;
+  /* Every day needs a start time: the general one or its own. */
+  const daysWithoutTime = dayIndices.filter((d) => !(dayStartTimes?.[String(d)] || startTime));
+  const missingTime = dayIndices.length > 0 ? daysWithoutTime.length > 0 : !startTime;
+  const showTimeError = triedToSave && missingTime;
 
   const buildDraft = (): Omit<Activity, "id"> => ({
     weekStart,
@@ -221,6 +227,12 @@ export function ActivityForm({
           e.preventDefault();
 
           if (!name.trim()) return;
+          if (missingTime) {
+            setTriedToSave(true);
+            const own = perDayTimes && document.getElementById(`day-time-${daysWithoutTime[0]}`);
+            (own || startTimeRef.current)?.focus();
+            return;
+          }
           if (conflicts.length > 0) {
             setConfirmConflicts(true);
             return;
@@ -270,29 +282,23 @@ export function ActivityForm({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="space-y-1.5">
-            <Label htmlFor="start-time">Horario (opcional)</Label>
-            <div className="flex gap-2">
-              <Input
-                ref={startTimeRef}
-                id="start-time"
-                type="time"
-                className="flex-1 min-w-0"
-                value={startTime}
-                onChange={(e) => setStartTime(e.target.value)}
-              />
-              {startTime && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="shrink-0"
-                  onClick={() => setStartTime("")}
-                >
-                  Quitar
-                </Button>
-              )}
-            </div>
-            {!hasAnyTime && (
-              <p className="text-[11px] text-muted-foreground">Sin horario: no envía avisos.</p>
+            <Label htmlFor="start-time">Horario</Label>
+            <Input
+              ref={startTimeRef}
+              id="start-time"
+              type="time"
+              className="min-w-0"
+              value={startTime}
+              onChange={(e) => setStartTime(e.target.value)}
+              aria-invalid={showTimeError && !perDayTimes}
+              aria-describedby={showTimeError ? "start-time-error" : undefined}
+            />
+            {showTimeError && (
+              <p id="start-time-error" role="alert" className="text-xs text-destructive">
+                {perDayTimes
+                  ? "Poné un horario general o la hora de cada día."
+                  : "Poné a qué hora empieza."}
+              </p>
             )}
             {startMin !== null && endMin !== null && hoursPerDay > 0 && (
               <p className="text-[11px] text-muted-foreground">
@@ -410,6 +416,7 @@ export function ActivityForm({
                         type="time"
                         className="flex-1 min-w-0"
                         value={dayTimes[String(d)] ?? ""}
+                        aria-invalid={showTimeError && daysWithoutTime.includes(d)}
                         onChange={(e) =>
                           setDayTimes((prev) => ({ ...prev, [String(d)]: e.target.value }))
                         }
@@ -419,7 +426,7 @@ export function ActivityForm({
                   <p className="sm:col-span-2 text-[11px] text-muted-foreground">
                     {startTime
                       ? `Los días sin hora usan el horario general (${startTime}).`
-                      : "Los días sin hora quedan sin horario."}
+                      : "Poné la hora de cada día o un horario general."}
                   </p>
                 </div>
               )}
