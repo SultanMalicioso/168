@@ -92,6 +92,8 @@ export interface Activity {
   color: string;
   category: Category;
   permanent?: boolean;
+  /** Everyday basics (eating, sleeping…): never copied to Google Calendar. */
+  essential?: boolean;
   weekStart?: string;
   /** Epoch ms; absent on activities created before it was tracked. */
   createdAt?: number;

@@ -101,6 +101,7 @@ export function ActivityForm({
   );
   const [color, setColor] = useState(initial?.color ?? defaultColor);
   const [category, setCategory] = useState<Category>(initial?.category ?? "otro");
+  const [essential, setEssential] = useState<boolean>(initial?.essential ?? false);
   const [permanent, setPermanent] = useState<boolean>(initial?.permanent ?? false);
   const [weekOption, setWeekOption] = useState<"current" | "next" | "specific">(
     initial?.weekStart ? "specific" : "current",
@@ -161,9 +162,10 @@ export function ActivityForm({
     return Object.keys(out).length > 0 ? out : undefined;
   })();
   const hasAnyTime = !!startTime || !!dayStartTimes;
-  /* Every day needs a start time: the general one or its own. */
+  /* Every day needs a start time, the general one or its own, unless it's essential. */
   const daysWithoutTime = dayIndices.filter((d) => !(dayStartTimes?.[String(d)] || startTime));
-  const missingTime = dayIndices.length > 0 ? daysWithoutTime.length > 0 : !startTime;
+  const missingTime =
+    !essential && (dayIndices.length > 0 ? daysWithoutTime.length > 0 : !startTime);
   const showTimeError = triedToSave && missingTime;
 
   const buildDraft = (): Omit<Activity, "id"> => ({
@@ -174,6 +176,7 @@ export function ActivityForm({
     dayIndices: dayIndices.length > 0 ? [...dayIndices].sort((a, b) => a - b) : undefined,
     color,
     category,
+    essential: essential || undefined,
     permanent,
     notes: notes.trim() || undefined,
     goalIds: goalIds.length > 0 ? goalIds : undefined,
@@ -280,19 +283,45 @@ export function ActivityForm({
           </div>
         </div>
 
+        <label className="flex items-start gap-3 rounded-xl border bg-muted/40 p-3 cursor-pointer">
+          <Switch checked={essential} onCheckedChange={setEssential} />
+          <div className="flex-1 min-w-0">
+            <div className="text-sm font-medium">Actividad esencial</div>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Para comer, bañarte o dormir. Queda solo en 168: no aparece en Google Calendar y el
+              horario es opcional.
+            </p>
+          </div>
+        </label>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="space-y-1.5">
-            <Label htmlFor="start-time">Horario</Label>
-            <Input
-              ref={startTimeRef}
-              id="start-time"
-              type="time"
-              className="min-w-0"
-              value={startTime}
-              onChange={(e) => setStartTime(e.target.value)}
-              aria-invalid={showTimeError && !perDayTimes}
-              aria-describedby={showTimeError ? "start-time-error" : undefined}
-            />
+            <Label htmlFor="start-time">{essential ? "Horario (opcional)" : "Horario"}</Label>
+            <div className="flex gap-2">
+              <Input
+                ref={startTimeRef}
+                id="start-time"
+                type="time"
+                className="flex-1 min-w-0"
+                value={startTime}
+                onChange={(e) => setStartTime(e.target.value)}
+                aria-invalid={showTimeError && !perDayTimes}
+                aria-describedby={showTimeError ? "start-time-error" : undefined}
+              />
+              {essential && startTime && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="shrink-0"
+                  onClick={() => setStartTime("")}
+                >
+                  Quitar
+                </Button>
+              )}
+            </div>
+            {essential && !hasAnyTime && (
+              <p className="text-[11px] text-muted-foreground">Sin horario: no envía avisos.</p>
+            )}
             {showTimeError && (
               <p id="start-time-error" role="alert" className="text-xs text-destructive">
                 {perDayTimes
@@ -426,7 +455,9 @@ export function ActivityForm({
                   <p className="sm:col-span-2 text-[11px] text-muted-foreground">
                     {startTime
                       ? `Los días sin hora usan el horario general (${startTime}).`
-                      : "Poné la hora de cada día o un horario general."}
+                      : essential
+                        ? "Los días sin hora quedan sin horario."
+                        : "Poné la hora de cada día o un horario general."}
                   </p>
                 </div>
               )}

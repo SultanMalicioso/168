@@ -479,6 +479,68 @@ describe("events created in Google", () => {
   });
 });
 
+describe("essential activities", () => {
+  const google = (g: ReturnType<typeof fakeGoogle>) => g.live().map((e) => e.summary);
+  const mark = (me: ReturnType<typeof account>, essential: boolean) => {
+    me.state.store = {
+      ...me.state.store,
+      activities: me.state.store.activities.map((a) => ({ ...a, essential })),
+    };
+  };
+
+  it("leave Google but stay in 168, and come back when unmarked", async () => {
+    const g = fakeGoogle();
+    const me = account([activity], tasks(1));
+    await me.run(g);
+    assert.deepEqual(google(g), ["Leer", "Tarea 0"]);
+
+    mark(me, true);
+    for (let i = 0; i < 2; i++) {
+      const { removed, updated, created } = await me.run(g);
+      assert.deepEqual([removed, updated, created], [nothing, nothing, nothing]);
+      assert.deepEqual(google(g), ["Tarea 0"]);
+      assert.equal(me.state.store.activities.length, 1);
+    }
+
+    mark(me, false);
+    assert.deepEqual((await me.run(g)).removed, nothing);
+    assert.deepEqual(google(g).sort(), ["Leer", "Tarea 0"]);
+    g.writes.length = 0;
+    await me.run(g);
+    assert.deepEqual(g.writes, []);
+  });
+
+  for (const linked of [true, false]) {
+    it(`also if created in Google, ${linked ? "linked" : "not linked yet"}`, async (t) => {
+      t.mock.method(console, "error", () => undefined);
+      const g = fakeGoogle();
+      const me = account([]);
+      g.userAdds({
+        id: "7i7p8hr2ik19tbe1f2ohcsve9v",
+        summary: "dormir",
+        start: { dateTime: "2026-12-23T02:15:00", timeZone: "UTC" },
+        end: { dateTime: "2026-12-23T11:45:00", timeZone: "UTC" },
+        recurrence: ["RRULE:FREQ=DAILY"],
+      } as unknown as GoogleEvent);
+      const refuses = (async (url, init) =>
+        init?.method === "PATCH" ? json(400, {}) : g.f(url, init)) as typeof fetch;
+      await me.run(linked ? g : { ...g, f: refuses });
+      assert.equal(!!g.live()[0].extendedProperties?.private["app"], linked);
+
+      mark(me, true);
+      for (let i = 0; i < 2; i++) {
+        const { removed, created } = await me.run(g);
+        assert.deepEqual([removed, created, google(g)], [nothing, nothing, []]);
+        assert.equal(me.state.store.activities.length, 1);
+      }
+
+      mark(me, false);
+      await me.run(g);
+      assert.deepEqual(google(g), ["dormir"]);
+    });
+  }
+});
+
 describe("OAuth", () => {
   it("only asks for the calendar 168 creates", () => {
     const url = new URL(authorizationUrl(creds, "https://168.test", "s"));
