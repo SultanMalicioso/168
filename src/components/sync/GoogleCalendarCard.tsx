@@ -109,7 +109,8 @@ export function GoogleCalendarCard() {
             {status.lastSyncedAt
               ? `Última actualización: ${new Date(status.lastSyncedAt).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short", hour12: false })}. `
               : "Todavía sin actualizar. "}
-            Lo que borres, renombres o cambies de horario en ese calendario también cambia en 168.
+            Lo que crees, borres, renombres o cambies de horario en ese calendario también cambia en
+            168.
           </p>
         )}
       </div>

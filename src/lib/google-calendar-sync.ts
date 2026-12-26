@@ -9,10 +9,12 @@ import {
 import { syncGoogleCalendar, type GoogleSyncResult } from "@/lib/google-calendar.functions";
 import {
   changesMessage,
+  createdMessage,
   hasChanges,
   undoChanges,
   type GoogleChanges,
 } from "@/lib/google-calendar-undo";
+import type { CreatedItems } from "@/lib/google-calendar-plan";
 import type { Store } from "@/lib/time-store";
 
 /* ------------------------------------------------------------------ *
@@ -78,8 +80,12 @@ function undo(changes: GoogleChanges) {
   }
 }
 
-async function showChanges(changes: GoogleChanges) {
+async function showChanges(changes: GoogleChanges, created: CreatedItems) {
+  const added = createdMessage(created);
+  if (!added && !hasChanges(changes)) return;
   await pullChanges();
+  if (added) toast(added);
+  if (!hasChanges(changes)) return;
   toast(changesMessage(changes), {
     duration: UNDO_MS,
     action: { label: "Deshacer", onClick: () => undo(changes) },
@@ -95,6 +101,7 @@ async function run(): Promise<GoogleSyncResult> {
     removed: { tasks: [], activities: [] },
     updated: { tasks: [], activities: [] },
   };
+  const created: CreatedItems = { tasks: [], activities: [] };
   try {
     for (let i = 0; result === "more" && i < MAX_RUNS; i++) {
       const reply = await syncGoogleCalendar({ data: { timeZone } });
@@ -103,13 +110,15 @@ async function run(): Promise<GoogleSyncResult> {
         changes[kind].tasks.push(...((reply[kind]?.tasks ?? []) as never[]));
         changes[kind].activities.push(...(reply[kind]?.activities ?? []));
       }
+      created.tasks.push(...(reply.created?.tasks ?? []));
+      created.activities.push(...(reply.created?.activities ?? []));
     }
   } catch (e) {
     setPending(true);
     throw e;
   } finally {
     lastRunAt = Date.now();
-    if (hasChanges(changes)) await showChanges(changes);
+    await showChanges(changes, created);
   }
   if (result === "more" || result === "busy") setPending(true);
   if (result === "busy") schedule(BUSY_MS);

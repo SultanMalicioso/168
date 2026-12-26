@@ -4,10 +4,13 @@ import {
   applyEdits,
   desiredEvents,
   findDeletions,
+  importEvents,
   planSync,
   todayIn,
+  type CreatedItems,
   type GoogleEvent,
   type RemovedItems,
+  type SyncPlan,
   type UpdatedItems,
 } from "@/lib/google-calendar-plan";
 import type { Store } from "@/lib/time-store";
@@ -244,7 +247,7 @@ async function listEvents(accessToken: string, base: string, f: Fetch): Promise<
     const query = new URLSearchParams({
       maxResults: "2500",
       fields:
-        "nextPageToken,items(id,recurringEventId,summary,start,end,recurrence,extendedProperties/private)",
+        "nextPageToken,items(id,recurringEventId,organizer/self,summary,description,start,end,recurrence,extendedProperties/private)",
       ...(pageToken ? { pageToken } : {}),
     });
     const page = await api<{ items?: GoogleEvent[]; nextPageToken?: string }>(
@@ -263,11 +266,15 @@ async function listEvents(accessToken: string, base: string, f: Fetch): Promise<
 async function saveEvent(
   accessToken: string,
   base: string,
-  event: GoogleEvent,
-  exists: boolean,
+  { event, exists, adopt }: SyncPlan["upsert"][number],
   f: Fetch,
 ) {
   const url = `${base}/${event.id}`;
+  if (adopt) {
+    /* The user's own event: mark it as linked and leave the rest as it is. */
+    const mark = { until: null, ...event.extendedProperties.private };
+    return api(accessToken, "PATCH", url, { extendedProperties: { private: mark } }, f);
+  }
   if (exists) {
     /* Only what 168 decides: the color or reminders the user set there stay. */
     const clear = { date: null, dateTime: null, timeZone: null };
@@ -323,7 +330,7 @@ async function inBatches<T, R>(items: T[], run: (item: T) => Promise<R>): Promis
 type SyncStore = Pick<Store, "activities" | "tasks">;
 
 /**
- * Runs one sync: first brings to 168 what the user deleted or changed in Google, then
+ * Runs one sync: first brings to 168 what the user deleted, changed or created in Google, then
  * copies 168 to the calendar. `more` is true when there is work left.
  */
 export async function syncCalendar<S extends SyncStore>(
@@ -341,7 +348,7 @@ export async function syncCalendar<S extends SyncStore>(
     now?: Date;
   },
   f: Fetch = fetch,
-): Promise<{ more: boolean; removed: RemovedItems; updated: UpdatedItems }> {
+): Promise<{ more: boolean; removed: RemovedItems; updated: UpdatedItems; created: CreatedItems }> {
   const { accessToken, calendarId, timeZone, known, now = new Date() } = input;
   const base = `/${encodeURIComponent(calendarId)}/events`;
   const today = todayIn(timeZone, now);
@@ -364,8 +371,11 @@ export async function syncCalendar<S extends SyncStore>(
   }
   const edits = applyEdits(store, existing, timeZone, now);
   const { updated, replaced } = edits;
-  store = edits.store;
-  if (deleted.length + updated.tasks.length + updated.activities.length > 0) {
+  const imports = importEvents(edits.store, existing, timeZone, now);
+  const { created } = imports;
+  store = imports.store;
+  const brought = [updated, created].flatMap((x) => [...x.tasks, ...x.activities]);
+  if (deleted.length + brought.length > 0) {
     await input.saveStore(store);
   }
 
@@ -381,6 +391,7 @@ export async function syncCalendar<S extends SyncStore>(
   plan.remove = [
     ...new Set([
       ...plan.remove,
+      ...imports.replaced,
       ...replaced.flatMap((r) => (stays.has(r.id) ? [r.by] : [r.by, r.id])),
     ]),
   ];
@@ -400,7 +411,7 @@ export async function syncCalendar<S extends SyncStore>(
       if (!isGone(e)) throw e;
     }
   });
-  await inBatches(upserts, ({ event, exists }) => saveEvent(accessToken, base, event, exists, f));
+  await inBatches(upserts, (change) => saveEvent(accessToken, base, change, f));
 
   const live = [...new Set([...plan.keep, ...upserts.map((u) => u.event.id)])].sort();
   if (JSON.stringify(live) !== JSON.stringify(known)) await input.saveKnown(live);
@@ -408,5 +419,6 @@ export async function syncCalendar<S extends SyncStore>(
     more: plan.remove.length + plan.upsert.length > removals.length + upserts.length,
     removed,
     updated,
+    created,
   };
 }
