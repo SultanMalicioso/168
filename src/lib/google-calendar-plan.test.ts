@@ -6,6 +6,7 @@ import {
   desiredEvents,
   eventIdOf,
   findDeletions,
+  importEvents,
   planSync,
   todayIn,
 } from "./google-calendar-plan";
@@ -424,5 +425,118 @@ describe("changes made in Google", () => {
     const open = { ...cut, recurrence: ["RRULE:FREQ=WEEKLY;UNTIL=20270301T105959Z;BYDAY=MO,WE"] };
     const p = planSync({ activities: [], tasks: [] }, [open, rest], TZ, NOW);
     assert.deepEqual(p.remove, [series.id, rest.id]);
+  });
+});
+
+describe("events created in Google", () => {
+  const now = new Date("2026-12-26T16:40:00Z");
+  const time = (dateTime: string) => ({ dateTime, timeZone: TZ });
+  const mine = (over: object = {}) =>
+    ({
+      id: "7i7p8hr2ik19tbe1f2ohcsve9v",
+      summary: "dormir",
+      start: time("2026-12-26T02:15:00-03:00"),
+      end: time("2026-12-26T11:45:00-03:00"),
+      recurrence: ["RRULE:FREQ=DAILY"],
+      ...over,
+    }) as unknown as GoogleEvent;
+  const single = (over: object = {}) => mine({ recurrence: undefined, ...over });
+  const empty = { activities: [] as Activity[], tasks: [] as Task[] };
+  const bring = (list: GoogleEvent[], store = empty) => importEvents(store, list, TZ, now);
+
+  it("a daily one becomes a permanent activity that goes on using that event", () => {
+    const event = mine({ description: "Sin <b>celular</b><br>A &amp; B" });
+    const { store, created } = bring([event]);
+    const [a] = store.activities;
+    assert.deepEqual(
+      [a.name, a.hoursPerDay, a.dayIndices, a.startTime, a.permanent, a.category, a.notes],
+      ["dormir", 9.5, [0, 1, 2, 3, 4, 5, 6], "02:15", true, "otro", "Sin celular\nA & B"],
+    );
+    assert.deepEqual(created.activities, [{ id: a.id, name: "dormir" }]);
+    const plan = planSync(store, [event], TZ, now);
+    assert.deepEqual(
+      plan.upsert.map((u) => [u.event.id, u.exists, u.adopt]),
+      [[event.id, true, true]],
+    );
+    assert.deepEqual(plan.remove, []);
+  });
+
+  it("a weekly one keeps its days and never starts before the user said", () => {
+    const { store } = bring([
+      mine({
+        recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU,TH"],
+        start: time("2027-01-12T09:00:00-03:00"),
+        end: time("2027-01-12T10:00:00-03:00"),
+      }),
+    ]);
+    assert.deepEqual(store.activities[0].dayIndices, [1, 3]);
+    const [e] = desiredEvents(store, TZ, "2026-12-26");
+    assert.deepEqual(e.start, time("2027-01-12T09:00:00"));
+  });
+
+  it("a single one becomes a task, with or without a time", () => {
+    const { store } = bring([
+      single({ id: "aaaaa", summary: "Turno" }),
+      single({
+        id: "bbbbb",
+        summary: "",
+        start: { date: "2026-12-30" },
+        end: { date: "2026-12-31" },
+      }),
+    ]);
+    assert.deepEqual(
+      store.tasks.map((t) => [t.name, t.dueDate, t.startTime, t.estimatedMinutes]),
+      [
+        ["Turno", "2026-12-26", "02:15", 570],
+        ["Sin título", "2026-12-30", undefined, 30],
+      ],
+    );
+  });
+
+  it("leaves in Google past ones and what 168 can't represent", () => {
+    const { store, replaced } = bring([
+      single({
+        id: "aaaa1",
+        start: time("2026-12-25T10:00:00-03:00"),
+        end: time("2026-12-25T11:00:00-03:00"),
+      }),
+      single({ id: "aaaa2", start: { date: "2026-12-28" }, end: { date: "2026-12-31" } }),
+      mine({ id: "aaaa3", recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=2"] }),
+      mine({ id: "aaaa4", recurrence: ["RRULE:FREQ=DAILY;COUNT=5"] }),
+      mine({ id: "aaaa5", recurrence: ["RRULE:FREQ=DAILY;UNTIL=20270110T000000Z"] }),
+      single({ id: "aaaa6_20261227", recurringEventId: "aaaa6" }),
+      single({ id: "aaaa7", organizer: { self: undefined } }),
+    ]);
+    assert.deepEqual([store.activities, store.tasks, replaced], [[], [], []]);
+  });
+
+  it("is brought only once, and never what 168 wrote or the user split", () => {
+    const first = bring([mine()]).store;
+    assert.deepEqual(bring([mine()], first).created, { tasks: [], activities: [] });
+
+    const own = desiredEvents({ activities: [activity()], tasks: [task()] }, TZ, "2026-12-26");
+    const half = { ...own[0], id: `${own[0].id}_R20270104T110000` };
+    const forgotten = bring([...own, half]);
+    assert.deepEqual(forgotten.created, { tasks: [], activities: [] });
+  });
+
+  it("an id Google wouldn't take back is replaced by 168's own event, once", () => {
+    const event = mine({ id: "aaaaa_R20261226T051500" });
+    const first = bring([event]);
+    assert.deepEqual(first.replaced, [event.id]);
+    const again = bring([event], first.store);
+    assert.deepEqual([again.replaced, again.store.activities.length], [[event.id], 1]);
+    const [u] = planSync(first.store, [event], TZ, now).upsert;
+    assert.match(u.event.id, /^[a-v0-9]{40}$/);
+    assert.equal(u.exists, false);
+  });
+
+  it("a day with its own time leaves the user's event with the usual one", () => {
+    const { store } = bring([mine()]);
+    const edited = { ...store.activities[0], dayStartTimes: { "0": "03:00" } };
+    const list = desiredEvents({ ...store, activities: [edited] }, TZ, "2026-12-26");
+    const main = list.find((e) => e.id === mine().id)!;
+    assert.equal(list.length, 2);
+    assert.deepEqual(main.recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=TU,WE,TH,FR,SA,SU"]);
   });
 });

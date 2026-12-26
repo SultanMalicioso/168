@@ -1,4 +1,4 @@
-import type { RemovedItems, UpdatedItems } from "@/lib/google-calendar-plan";
+import type { CreatedItems, RemovedItems, UpdatedItems } from "@/lib/google-calendar-plan";
 import { restoreTask, updateTask } from "@/lib/task-utils";
 import type { Activity, Store } from "@/lib/time-store";
 
@@ -31,6 +31,15 @@ export function changesMessage({ removed, updated }: GoogleChanges): string {
   return edited.length === 1
     ? `Actualizamos «${edited[0]}» con lo que cambiaste en Google Calendar.`
     : `Actualizamos ${edited.length} elementos que cambiaste en Google Calendar.`;
+}
+
+/** Without undo: taking it out of 168 would delete the user's event in Google. */
+export function createdMessage(created: CreatedItems): string | null {
+  const [first, ...rest] = [...created.activities, ...created.tasks];
+  if (!first) return null;
+  return rest.length === 0
+    ? `Agregamos «${first.name}», que creaste en Google Calendar.`
+    : `Agregamos ${rest.length + 1} elementos que creaste en Google Calendar.`;
 }
 
 /** Puts back what Google can change of an activity; the rest stays as it is now. */

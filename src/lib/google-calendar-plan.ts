@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   activityDays,
   mondayKeyOf,
+  nextColor,
   startTimeOn,
   type Activity,
   type Store,
@@ -28,6 +29,10 @@ import { trashTask, updateTask } from "@/lib/task-utils";
  * what 168 wrote: if 168 would write the same today but the event says something
  * else, the user changed it there. If both changed, 168 wins. What 168 can't
  * represent (every two weeks, a single date of a series…) stays only in Google.
+ *
+ * Events the user creates in that calendar become activities or tasks. The new
+ * item's id carries the event's own id, so 168 goes on using that same event
+ * (its color, reminders and guests stay) and never brings it twice.
  * ------------------------------------------------------------------ */
 
 const DAY_MS = 86_400_000;
@@ -48,10 +53,13 @@ export interface GoogleEvent {
   extendedProperties: { private: Record<string, string> };
   /** Only on single occurrences the user changed inside a series. */
   recurringEventId?: string;
+  /** `self` is missing on invitations from other calendars. */
+  organizer?: { self?: boolean };
 }
 
 export interface SyncPlan {
-  upsert: { event: GoogleEvent; exists: boolean }[];
+  /** `adopt`: the user's own event, already right; it only needs 168's mark. */
+  upsert: { event: GoogleEvent; exists: boolean; adopt?: boolean }[];
   remove: string[];
   /** Planned events that are already in the calendar. */
   keep: string[];
@@ -78,6 +86,12 @@ export interface RemovedItems {
 export interface UpdatedItems {
   tasks: Task[];
   activities: Activity[];
+}
+
+/** What was added to 168 because the user created it in Google. */
+export interface CreatedItems {
+  tasks: { id: string; name: string }[];
+  activities: { id: string; name: string }[];
 }
 
 /* ---------------- dates as yyyy-mm-dd, independent of the server's zone ---------------- */
@@ -116,7 +130,19 @@ function at(day: string, minutes: number, timeZone: string): EventTime {
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 
 /** Google accepts ids in base32hex (0-9, a-v): a hex digest fits. */
-export const eventIdOf = (key: string) => sha(`168:${key}`).slice(0, 40);
+const REUSABLE_ID = /^[a-v0-9]{5,200}$/;
+
+/**
+ * Id in 168 of what the user created in Google. "g_" carries the event's id, to go
+ * on using it. Ids Google wouldn't take back ("h_") get a new event instead.
+ */
+const importedId = (eventId: string) =>
+  REUSABLE_ID.test(eventId) ? `g_${eventId}` : `h_${sha(eventId).slice(0, 20)}`;
+
+const isImported = (id: string) => /^[gh]_/.test(id);
+
+export const eventIdOf = (key: string) =>
+  /^[at]:g_([a-v0-9]{5,200})$/.exec(key)?.[1] ?? sha(`168:${key}`).slice(0, 40);
 
 const taskKey = (id: string) => `t:${id}`;
 
@@ -150,8 +176,8 @@ function activityEvents(a: Activity, timeZone: string, today: string): Planned[]
   const thisWeek = mondayKeyOf(today);
   let week = isDate(a.weekStart) ? mondayKeyOf(a.weekStart) : thisWeek;
   if (a.permanent) {
-    /* Permanent activities show every week: never start them in the future. */
-    if (week > thisWeek) week = thisWeek;
+    /* They show every week: only start in the future what the user set so in Google. */
+    if (week > thisWeek && !isImported(a.id)) week = thisWeek;
   } else if (week < thisWeek) {
     return [];
   }
@@ -180,9 +206,17 @@ function activityEvents(a: Activity, timeZone: string, today: string): Planned[]
     };
   };
 
+  /* The event the user created keeps the usual time; other times get their own. */
+  const usual = parseTime(a.startTime);
+  const main = !a.id.startsWith("g_")
+    ? null
+    : usual !== null && daysByTime.has(usual)
+      ? usual
+      : [...daysByTime.keys()][0];
+
   return [...daysByTime].flatMap(([start, days]) =>
     a.permanent
-      ? [plan(`a:${a.id}:${start}`, start, days)]
+      ? [plan(start === main ? `a:${a.id}` : `a:${a.id}:${start}`, start, days)]
       : days.map((day) => plan(`a:${a.id}:${start}:${day}`, start, [day])),
   );
 }
@@ -647,11 +681,148 @@ export function applyEdits<S extends Plannable>(
   };
 }
 
+/* ---------------- events created in Google ---------------- */
+
+/** Google keeps descriptions as HTML; 168's notes are plain text. */
+const plainText = (html: string | undefined) =>
+  (html ?? "")
+    .replace(/<br\s*\/?>|<\/(p|div|li)>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+
+const UNTITLED = "Sin título";
+
+export interface GoogleImports<S> {
+  store: S;
+  created: CreatedItems;
+  /** Events 168 can't go on using: its own copy takes their place. */
+  replaced: string[];
+}
+
+/**
+ * Adds to 168 the events the user created in the calendar: a weekly or daily one
+ * becomes a permanent activity, a single one a task. Past ones and what 168 can't
+ * represent (with an end date, every two weeks, several days…) stay only in Google.
+ */
+export function importEvents<S extends Plannable>(
+  store: S,
+  existing: GoogleEvent[],
+  timeZone: string,
+  now: Date,
+): GoogleImports<S> {
+  const today = todayIn(timeZone, now);
+  const ours = ownEvents(existing);
+  const byId = new Map(existing.map((e) => [e.id, e]));
+  const planned = new Set(desiredEvents(store, timeZone, today).map((e) => e.id));
+  const items = new Set([...store.activities, ...allTasks(store)].map((x) => x.id));
+  const activities = [...store.activities];
+  const tasks = [...store.tasks];
+  const out: Omit<GoogleImports<S>, "store"> = {
+    created: { tasks: [], activities: [] },
+    replaced: [],
+  };
+
+  /** Part of a series of 168 that the user split in two: not a new one. */
+  const isSplit = (e: GoogleEvent) => {
+    const base = e.id.split("_R")[0];
+    if (base !== e.id && (ours.has(base) || planned.has(base))) return true;
+    const key = e.extendedProperties?.private?.["key"];
+    const original = key && byId.get(eventIdOf(key));
+    return !!original && !!e.recurrence && seriesEnd(original, timeZone) !== null;
+  };
+
+  for (const e of existing) {
+    if (e.recurringEventId || ours.has(e.id) || isSplit(e)) continue;
+    if (e.organizer && !e.organizer.self) continue;
+    const id = importedId(e.id);
+    const reusable = id.startsWith("g_");
+    if (items.has(id)) {
+      /* Added by a run that broke before finishing. */
+      if (!reusable) out.replaced.push(e.id);
+      continue;
+    }
+    const found = read(e, timeZone);
+    if (!found || (found.days ? seriesEnd(e, timeZone) !== null : found.day < today)) continue;
+
+    const name = found.name || UNTITLED;
+    const notes = plainText(e.description);
+    const createdAt = now.getTime();
+    if (found.days) {
+      activities.push({
+        id,
+        name,
+        hoursPerDay: found.minutes / 60,
+        daysPerWeek: found.days.length,
+        dayIndices: found.days,
+        startTime: formatTime(found.start!),
+        weekStart: mondayKeyOf(found.day),
+        permanent: true,
+        color: nextColor(activities),
+        category: "otro",
+        completion: "timer",
+        notes: text(notes, 2000) || undefined,
+        createdAt,
+      });
+      out.created.activities.push({ id, name });
+    } else {
+      tasks.push({
+        id,
+        name,
+        status: "pending",
+        priority: "medium",
+        dueDate: found.day,
+        startTime: found.start === null ? undefined : formatTime(found.start),
+        estimatedMinutes: found.start === null ? DEFAULT_TASK_MINUTES : found.minutes,
+        notes: text(notes, 1000) || undefined,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      out.created.tasks.push({ id, name });
+    }
+    items.add(id);
+    if (!reusable) out.replaced.push(e.id);
+  }
+  return { ...out, store: { ...store, activities, tasks } };
+}
+
+/** Whether the user's event already says what 168 would write in it. */
+function saysTheSame(e: GoogleEvent, planned: GoogleEvent, timeZone: string): boolean {
+  const [a, b] = [read(e, timeZone), read(planned, timeZone)];
+  return (
+    !!a &&
+    !!b &&
+    (a.name || UNTITLED) === b.name &&
+    a.start === b.start &&
+    a.minutes === b.minutes &&
+    /* A series may start on any of its days. */
+    (a.days ? a.days.join() === b.days?.join() : !b.days && a.day === b.day)
+  );
+}
+
+/** Rewriting a series the user created must not add days before the one it starts on. */
+function keepStart(planned: GoogleEvent, e: GoogleEvent, timeZone: string): GoogleEvent {
+  const from = read(e, timeZone);
+  const to = read(planned, timeZone);
+  if (!from?.days || !to?.days || to.start === null || from.day <= to.day) return planned;
+  let day = from.day;
+  while (!to.days.includes(weekdayOf(day))) day = addDays(day, 1);
+  return {
+    ...planned,
+    start: at(day, to.start, timeZone),
+    end: at(day, to.start + to.minutes, timeZone),
+  };
+}
+
 /* ---------------- what has to change ---------------- */
 
 /**
  * Compares the calendar with what it should contain. Events the user added
- * to it by hand are never touched. Finished events stay as history (the app
+ * that 168 did not import are never touched. Finished events stay as history (the app
  * forgets completed tasks after a day), unless their task was deleted.
  */
 export function planSync(
@@ -671,13 +842,23 @@ export function planSync(
   const thisWeek = mondayKeyOf(today);
 
   const ours = ownEvents(existing);
+  const byId = new Map(existing.map((e) => [e.id, e]));
 
   /* The past of a series the user ended is theirs: it stays. */
   const ended = new Set(existing.filter((e) => isOver(e, timeZone, now)).map((e) => e.id));
 
   const upsert = desired
     .filter((e) => ours.get(e.id)?.["hash"] !== e.extendedProperties.private["hash"])
-    .map((event) => ({ event, exists: ours.has(event.id) }));
+    .map((event) => {
+      const found = byId.get(event.id);
+      const adopt = !!found && !ours.has(event.id) && saysTheSame(found, event, timeZone);
+      const imported = event.extendedProperties.private["key"].startsWith("a:g_");
+      return {
+        event: found && imported ? keepStart(event, found, timeZone) : event,
+        exists: !!found,
+        ...(adopt ? { adopt } : {}),
+      };
+    });
 
   const remove = [...ours]
     .filter(([id, props]) => {
