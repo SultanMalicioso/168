@@ -53,8 +53,9 @@ class GoogleApiError extends Error {
   constructor(
     readonly status: number,
     readonly reason: string,
+    detail = "",
   ) {
-    super(`Google ${status} ${reason}`);
+    super(`Google ${status} ${reason} ${detail}`.trim());
   }
 }
 
@@ -194,12 +195,12 @@ async function api<T>(
     if (res.ok) return (res.status === 204 ? undefined : await res.json()) as T;
 
     const error = (await res.json().catch(() => null)) as {
-      error?: { errors?: { reason?: string }[] };
+      error?: { message?: string; errors?: { reason?: string }[] };
     } | null;
     const reason = error?.error?.errors?.[0]?.reason ?? "";
     const busy =
       res.status === 429 || res.status >= 500 || /rateLimitExceeded|quotaExceeded/i.test(reason);
-    if (!busy || attempt >= 2) throw new GoogleApiError(res.status, reason);
+    if (!busy || attempt >= 2) throw new GoogleApiError(res.status, reason, error?.error?.message);
     await wait(retryMs * 2 ** attempt);
   }
 }
@@ -263,21 +264,41 @@ async function listEvents(accessToken: string, base: string, f: Fetch): Promise<
   return out;
 }
 
+/** Nulls for what has to go. Google refuses to clear what the event doesn't have. */
+const cleared = (now: object | undefined, next: object) =>
+  Object.fromEntries(
+    Object.keys(now ?? {})
+      .filter((k) => !(k in next))
+      .map((k) => [k, null]),
+  );
+
 async function saveEvent(
   accessToken: string,
   base: string,
   { event, exists, adopt }: SyncPlan["upsert"][number],
+  /** As it is now in Google. */
+  found: GoogleEvent | undefined,
   f: Fetch,
 ) {
   const url = `${base}/${event.id}`;
   if (adopt) {
     /* The user's own event: mark it as linked and leave the rest as it is. */
-    const mark = { until: null, ...event.extendedProperties.private };
-    return api(accessToken, "PATCH", url, { extendedProperties: { private: mark } }, f);
+    const { until } = found?.extendedProperties?.private ?? {};
+    const mark = event.extendedProperties.private;
+    const body = {
+      extendedProperties: { private: { ...cleared(until ? { until } : {}, mark), ...mark } },
+    };
+    try {
+      return await api(accessToken, "PATCH", url, body, f);
+    } catch (e) {
+      /* One event Google won't let us mark must not stop the rest: the next sync retries. */
+      if (!(e instanceof GoogleApiError) || e.status !== 400) throw e;
+      console.error("google calendar [adopt]", e);
+      return;
+    }
   }
   if (exists) {
     /* Only what 168 decides: the color or reminders the user set there stay. */
-    const clear = { date: null, dateTime: null, timeZone: null };
     return api(
       accessToken,
       "PATCH",
@@ -285,8 +306,8 @@ async function saveEvent(
       {
         ...event,
         description: event.description ?? "",
-        start: { ...clear, ...event.start },
-        end: { ...clear, ...event.end },
+        start: { ...cleared(found?.start, event.start), ...event.start },
+        end: { ...cleared(found?.end, event.end), ...event.end },
       },
       f,
     );
@@ -411,7 +432,10 @@ export async function syncCalendar<S extends SyncStore>(
       if (!isGone(e)) throw e;
     }
   });
-  await inBatches(upserts, (change) => saveEvent(accessToken, base, change, f));
+  const byId = new Map(existing.map((e) => [e.id, e]));
+  await inBatches(upserts, (change) =>
+    saveEvent(accessToken, base, change, byId.get(change.event.id), f),
+  );
 
   const live = [...new Set([...plan.keep, ...upserts.map((u) => u.event.id)])].sort();
   if (JSON.stringify(live) !== JSON.stringify(known)) await input.saveKnown(live);
