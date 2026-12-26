@@ -59,6 +59,16 @@ function fakeGoogle() {
       const time = (t: object) =>
         Object.fromEntries(Object.entries(t).filter(([, v]) => v !== null));
       const old = events.get(id!)!;
+      /* Google answers this to clearing something the event doesn't have. */
+      const clearsNothing = (next: object = {}, now: object = {}) =>
+        Object.entries(next).some(([k, v]) => v === null && !(k in now));
+      if (
+        clearsNothing(body.start, old.start) ||
+        clearsNothing(body.end, old.end) ||
+        clearsNothing(body.extendedProperties.private, old.extendedProperties?.private)
+      ) {
+        return json(400, { error: { message: "Required", errors: [{ reason: "required" }] } });
+      }
       const mark = { ...old.extendedProperties?.private, ...body.extendedProperties.private };
       const merged = {
         ...old,
@@ -439,6 +449,23 @@ describe("events created in Google", () => {
     g.writes.length = 0;
     await me.run(g);
     assert.deepEqual(g.writes, []);
+  });
+
+  it("an event Google won't let 168 mark doesn't stop the rest", async (t) => {
+    t.mock.method(console, "error", () => undefined);
+    const g = fakeGoogle();
+    const me = account([activity]);
+    g.userAdds(mine as unknown as GoogleEvent);
+    const f = (async (url, init) =>
+      init?.method === "PATCH"
+        ? json(400, { error: { errors: [{ reason: "required" }] } })
+        : g.f(url, init)) as typeof fetch;
+    const { created, more } = await me.run({ ...g, f });
+    assert.deepEqual([created.activities.length, more], [1, false]);
+    assert.ok(g.live().some((e) => e.summary === "Leer"));
+    /* Retried, without bringing it again. */
+    assert.deepEqual((await me.run(g)).created, nothing);
+    assert.equal(g.live().find((e) => e.id === mine.id)!.extendedProperties.private["app"], "168");
   });
 
   it("the second half of a series split before 168 saw it ends up as one event", async () => {
