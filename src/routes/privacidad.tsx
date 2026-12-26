@@ -58,11 +58,12 @@ function PrivacyPage() {
         <li>
           <strong>Google Calendar:</strong> si lo conectás, guardamos el permiso que te da Google y
           copiamos tus actividades con horario y tus tareas con fecha (nombre, horario y notas) a un
-          calendario aparte, «168», en tu cuenta de Google. Ese permiso solo alcanza a ese
-          calendario: no podemos ver los demás. De los eventos de ese calendario leemos el nombre,
-          el horario y la descripción: los que crees ahí se guardan también en 168, y si los cambiás
-          o los borrás, también cambian en 168. Podés desconectarlo cuando quieras desde{" "}
-          <Link to="/auth">Tus datos y cuenta</Link>, y se borran el permiso y el calendario.
+          calendario aparte, «168», en tu cuenta de Google. Las actividades que marcás como
+          esenciales no se copian. Ese permiso solo alcanza a ese calendario: no podemos ver los
+          demás. De los eventos de ese calendario leemos el nombre, el horario y la descripción: los
+          que crees ahí se guardan también en 168, y si los cambiás o los borrás, también cambian en
+          168. Podés desconectarlo cuando quieras desde <Link to="/auth">Tus datos y cuenta</Link>,
+          y se borran el permiso y el calendario.
         </li>
         <li>
           <strong>Lista de espera de Pro:</strong> si te anotás en la lista de espera de 168 Pro,
@@ -109,8 +110,9 @@ function PrivacyPage() {
           <strong>Lovable</strong> y <strong>Google</strong>: solo si elegís “Continuar con Google”.
         </li>
         <li>
-          <strong>Google Calendar</strong>: recibe tus actividades y tareas, solo si lo conectás. El
-          uso que hace 168 de la información recibida de las API de Google cumple la{" "}
+          <strong>Google Calendar</strong>: recibe tus actividades y tareas, salvo las actividades
+          que marcás como esenciales, y solo si lo conectás. El uso que hace 168 de la información
+          recibida de las API de Google cumple la{" "}
           <a href="https://developers.google.com/terms/api-services-user-data-policy">
             Política de Datos del Usuario de los Servicios de API de Google
           </a>

@@ -17,6 +17,7 @@ import { trashTask, updateTask } from "@/lib/task-utils";
  * - A permanent activity with a start time → one weekly event per distinct
  *   start time. One-week activities → one event per day.
  * - A task with a date → an event at its time, or all day without one.
+ * - Activities marked as essential stay only in 168.
  *
  * Event ids are derived from the activity / task, so the sync needs no
  * mapping table and repeating it never duplicates anything.
@@ -170,6 +171,7 @@ function build(
 }
 
 function activityEvents(a: Activity, timeZone: string, today: string): Planned[] {
+  if (a.essential) return [];
   const minutes = Math.round(Math.min(24, Math.max(0, Number(a.hoursPerDay) || 0)) * 60);
   if (minutes === 0) return [];
 
@@ -874,6 +876,12 @@ export function planSync(
     const key = e.extendedProperties?.private?.["key"];
     if (!key || wanted.has(eventIdOf(key)) || ended.has(e.id)) continue;
     if (continues(e, eventIdOf(key))) remove.push(e.id);
+  }
+
+  /* Created in Google and marked as essential before 168 linked it. */
+  for (const a of store.activities) {
+    const id = eventIdOf(`a:${a.id}`);
+    if (a.essential && a.id.startsWith("g_") && byId.has(id) && !ours.has(id)) remove.push(id);
   }
 
   return { upsert, remove, keep: [...ours.keys()].filter((id) => wanted.has(id)) };

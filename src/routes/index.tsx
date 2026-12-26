@@ -856,6 +856,11 @@ function Index() {
                                 <Pin className="h-2.5 w-2.5" /> Permanente
                               </span>
                             )}
+                            {a.essential && (
+                              <span className="inline-flex items-center rounded-full bg-foreground/8 border border-foreground/15 px-1.5 py-0.5 text-[10px] font-medium">
+                                Esencial
+                              </span>
+                            )}
                             {(a.goalIds ?? []).map((gid) => {
                               const g = store.goals.find((x) => x.id === gid);
                               if (!g) return null;

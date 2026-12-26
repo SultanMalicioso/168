@@ -365,13 +365,13 @@ function DayCard({
         {changedThisDay && (
           <span className="inline-flex items-center gap-1.5 text-muted-foreground">
             · Solo los {DAY_NAMES[day].toLowerCase()}
-            {onSetTime && a.startTime && (
+            {onSetTime && (a.startTime || a.essential) && (
               <button
                 type="button"
                 onClick={() => onSetTime(null)}
                 className="underline underline-offset-2 hover:text-foreground"
               >
-                Volver a {a.startTime}
+                {a.startTime ? `Volver a ${a.startTime}` : "Quitar"}
               </button>
             )}
           </span>

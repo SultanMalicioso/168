@@ -95,6 +95,25 @@ describe("activities", () => {
   });
 });
 
+describe("essential activities", () => {
+  it("have no events, with a general time or one per day", () => {
+    const daily = { essential: true, dayStartTimes: { "2": "10:00" } };
+    assert.deepEqual(events([activity(daily)]), []);
+    assert.deepEqual(events([activity({ ...daily, permanent: false, weekStart: TODAY })]), []);
+  });
+
+  it("don't affect the others, nor the tasks", () => {
+    const list = events(
+      [activity({ essential: true }), activity({ id: "a2", name: "Leer", essential: false })],
+      [task()],
+    );
+    assert.deepEqual(
+      list.map((e) => e.summary),
+      ["Leer", "Entregar"],
+    );
+  });
+});
+
 describe("tasks", () => {
   it("all day without a time, at its time otherwise", () => {
     assert.deepEqual(events([], [task()])[0].end, { date: "2026-12-25" });
